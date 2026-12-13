@@ -497,3 +497,19 @@ func TestShutdownClearsRememberedFailures(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+func TestCommitDeadlineCountsFromArrival(t *testing.T) {
+	release := make(chan struct{})
+	env := newTestEnv(t, heldOpen(release, okText))
+	t.Cleanup(func() { close(release) })
+	go env.postWhileReading(t, plainRequest, func() { env.clock.advance(55 * time.Second) })
+	env.clock.armed(t, commitAfter-55*time.Second)
+}
+
+func TestCommitIsDueAtOnceWhenTheUploadTookLongerThanTheDeadline(t *testing.T) {
+	release := make(chan struct{})
+	env := newTestEnv(t, heldOpen(release, okText))
+	t.Cleanup(func() { close(release) })
+	go env.postWhileReading(t, plainRequest, func() { env.clock.advance(commitAfter + 10*time.Second) })
+	env.clock.armed(t, 0)
+}

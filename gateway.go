@@ -221,6 +221,7 @@ func readBody(r *http.Request) ([]byte, error) {
 }
 
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	arrived := g.clock.Now()
 	w.Header().Set("request-id", g.newID("req_"))
 	w.Header().Set("x-astra-version", version)
 	pin, pinErr := g.auth.Pin()
@@ -256,16 +257,16 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if pinErr == nil {
 		pinErr = g.auth.Holds(pin)
 	}
-	g.messages(w, r, parsed, pin, pinErr)
+	g.messages(w, r, parsed, arrived, pin, pinErr)
 }
 
-func (g *Gateway) messages(w http.ResponseWriter, r *http.Request, parsed parsedRequest, pin Identity, pinErr error) {
+func (g *Gateway) messages(w http.ResponseWriter, r *http.Request, parsed parsedRequest, arrived time.Time, pin Identity, pinErr error) {
 	req := parsed.Request
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	x := &exchange{g: g, ctx: ctx, cancel: cancel, req: req, estimate: requestEstimate(req), pin: pin, account: pin.Hash(), ids: requestIDsFor(r.Header.Get("x-astra-cache-key"), r.Header.Get("x-astra-loop-key"))}
+	x := &exchange{g: g, ctx: ctx, cancel: cancel, req: req, pin: pin, account: pin.Hash(), ids: requestIDsFor(r.Header.Get("x-astra-cache-key"), r.Header.Get("x-astra-loop-key"))}
 	if req.Stream {
-		x.commitC, x.stopCommit = g.clock.After(commitAfter)
+		x.commitC, x.stopCommit = g.clock.After(max(commitAfter-g.clock.Now().Sub(arrived), 0))
 		defer x.stopCommit()
 		x.sink = &sseSink{w: w, id: g.newID("msg_"), model: req.Model}
 	} else {
@@ -566,6 +567,7 @@ func (x *exchange) watchLiveness() {
 }
 
 func (x *exchange) prepare() error {
+	x.estimate = requestEstimate(x.req)
 	var err error
 	if x.shape, err = x.g.backend.Shape(x.ctx, x.pin, x.req.Model); err != nil {
 		return err
@@ -630,9 +632,11 @@ func (x *exchange) keepaliveNow() error {
 	return nil
 }
 
-func (x *exchange) step(body []byte) (streamState, *responseStream, error) {
+func (x *exchange) step(input []json.RawMessage) (streamState, *responseStream, error) {
 	var stream *backendStream
+	var body []byte
 	err := x.await(func() (err error) {
+		body = requestBody(x.req.Model, x.shape, x.tr, input, x.ids.Cache)
 		stream, err = x.g.backend.Open(x.ctx, x.pin, x.ids, x.shape.Lite, body, x.g.idle)
 		return err
 	})
@@ -644,11 +648,11 @@ func (x *exchange) step(body []byte) (streamState, *responseStream, error) {
 		if errors.As(err, &failure) && refreshesModels(failure) {
 			x.g.backend.staleModels(x.pin)
 		}
-		return streaming, nil, err
+		return streaming, nil, withTool(err, body)
 	}
 	rs := newResponseStream(x.sink, x.account, x.req.Model)
 	state, err := x.consume(stream, rs)
-	return state, rs, err
+	return state, rs, withTool(err, body)
 }
 
 func (x *exchange) run() error {
@@ -658,10 +662,9 @@ func (x *exchange) run() error {
 		if n > maxContinuations {
 			return errContinuations
 		}
-		body := requestBody(x.req.Model, x.shape, x.tr, input, x.ids.Cache)
-		state, rs, err := x.step(body)
+		state, rs, err := x.step(input)
 		if err != nil {
-			return withTool(err, body)
+			return err
 		}
 		for reason, count := range rs.removed {
 			x.g.logger.Printf("astra: backend removed %d reasoning items (%s)", count, reason)
