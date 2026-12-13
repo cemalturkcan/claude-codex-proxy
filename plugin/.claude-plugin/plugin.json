@@ -1,5 +1,8 @@
 {
-  "name": "claude-codex-proxy",
+  "name": "astra-bridge",
   "version": "1.0.0",
-  "description": "Route GPT-6.3 Astra turns through the local Codex gateway."
+  "description": "Route GPT-6.3 Astra turns through the local Codex gateway.",
+  "author": {
+    "name": "cemalturkcan"
+  }
 }

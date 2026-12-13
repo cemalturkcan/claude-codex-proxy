@@ -1,11 +1,17 @@
 {
+  "model": "opus",
   "env": {
-    "ANTHROPIC_BASE_URL": "http://127.0.0.1:18463",
+    "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "1",
     "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "828400"
   },
   "modelPicker": {
     "options": [
       { "model": "gpt-6.3-astra", "label": "GPT-6.3 Astra" }
     ]
+  },
+  "modelSettings": {
+    "claude-opus-5-5": { "effortLevel": "medium" },
+    "claude-fable-5-2": { "effortLevel": "medium" },
+    "gpt-6.3-astra": { "effortLevel": "high" }
   }
 }
