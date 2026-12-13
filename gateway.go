@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +24,7 @@ const (
 	maxBodyBytes = 256 << 20
 	commitAfter  = 60 * time.Second
 	pingEvery    = 15 * time.Second
+	recallFor    = 2 * time.Minute
 	base62       = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 )
 
@@ -67,12 +70,24 @@ type Gateway struct {
 	newID   func(string) string
 	logger  *log.Logger
 
-	mu     sync.Mutex
-	limits map[Identity]time.Time
+	mu      sync.Mutex
+	limits  map[Identity]time.Time
+	recalls map[requestKey]recalled
+}
+
+type requestKey struct {
+	pin    Identity
+	thread string
+	body   [32]byte
+}
+
+type recalled struct {
+	at    time.Time
+	reply failureReply
 }
 
 func NewGateway(ctx context.Context, auth *AuthStore, backend *Backend, expand mediaExpander) *Gateway {
-	return &Gateway{ctx: ctx, auth: auth, backend: backend, expand: expand, clock: realClock{}, idle: defaultIdle, newID: randomID, logger: log.Default(), limits: map[Identity]time.Time{}}
+	return &Gateway{ctx: ctx, auth: auth, backend: backend, expand: expand, clock: realClock{}, idle: defaultIdle, newID: randomID, logger: log.Default(), limits: map[Identity]time.Time{}, recalls: map[requestKey]recalled{}}
 }
 
 func writeJSON(w http.ResponseWriter, status int, body []byte) {
@@ -157,12 +172,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, []byte(threadNotFound))
 		return
 	}
-	g.messages(w, r, req, estimateTokens(req, len(body)))
+	g.messages(w, r, req, body, estimateTokens(req, len(body)))
 }
 
-func (g *Gateway) messages(w http.ResponseWriter, r *http.Request, req Request, estimate int) {
+func (g *Gateway) messages(w http.ResponseWriter, r *http.Request, req Request, body []byte, estimate int) {
 	ctx := r.Context()
 	x := &exchange{g: g, ctx: ctx, req: req, estimate: estimate, ids: requestIDsFor(r.Header.Get("x-astra-cache-key"), r.Header.Get("x-astra-loop-key"))}
+	hash, _, hashed := bodyHash(body)
 	if req.Stream {
 		x.commitC, x.stopCommit = g.clock.After(commitAfter)
 		defer x.stopCommit()
@@ -172,7 +188,14 @@ func (g *Gateway) messages(w http.ResponseWriter, r *http.Request, req Request, 
 	}
 	defer func() { x.stopPing() }()
 	err := x.pinIdentity(w)
+	key := requestKey{x.pin, x.ids.Thread, hash}
 	if err == nil {
+		if hashed && !req.Stream {
+			if reply, ok := g.recall(key); ok {
+				writeReply(w, reply)
+				return
+			}
+		}
 		if until, limited := g.limitedUntil(x.pin); limited {
 			writeReply(w, usageLimited(until))
 			return
@@ -190,7 +213,34 @@ func (g *Gateway) messages(w http.ResponseWriter, r *http.Request, req Request, 
 		g.logger.Printf("astra: client left before the response finished")
 		return
 	}
-	x.sink.fail(g.verdict(x, err))
+	reply := g.verdict(x, err)
+	x.sink.fail(reply)
+	if hashed && x.sink.committed() && !reply.retryable() {
+		g.remember(key, reply)
+	}
+}
+
+func (g *Gateway) remember(key requestKey, reply failureReply) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := g.clock.Now()
+	for k, entry := range g.recalls {
+		if now.Sub(entry.at) >= recallFor {
+			delete(g.recalls, k)
+		}
+	}
+	g.recalls[key] = recalled{at: now, reply: reply}
+}
+
+func (g *Gateway) recall(key requestKey) (failureReply, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	entry, ok := g.recalls[key]
+	if !ok {
+		return failureReply{}, false
+	}
+	delete(g.recalls, key)
+	return entry.reply, g.clock.Now().Sub(entry.at) < recallFor
 }
 
 func (g *Gateway) verdict(x *exchange, err error) failureReply {
@@ -399,6 +449,7 @@ func (e *clientWriteError) Error() string { return "client write failed: " + e.e
 type messageSink interface {
 	streamSink
 	commit() error
+	committed() bool
 	ping() error
 	wrote() bool
 	finish(stop string, usage anthropicUsage) error
@@ -459,6 +510,8 @@ func (s *sseSink) send(name string, payload []byte) error {
 	s.written = true
 	return nil
 }
+
+func (s *sseSink) committed() bool { return s.started }
 
 func (s *sseSink) wrote() bool {
 	w := s.written && s.started
@@ -598,9 +651,10 @@ type jsonSink struct {
 	sig     string
 }
 
-func (s *jsonSink) commit() error { return nil }
-func (s *jsonSink) ping() error   { return nil }
-func (s *jsonSink) wrote() bool   { return false }
+func (s *jsonSink) commit() error   { return nil }
+func (s *jsonSink) committed() bool { return false }
+func (s *jsonSink) ping() error     { return nil }
+func (s *jsonSink) wrote() bool     { return false }
 
 func (s *jsonSink) open(kind string) error {
 	s.kind, s.sig = kind, ""
@@ -643,4 +697,36 @@ func (s *jsonSink) finish(stop string, usage anthropicUsage) error {
 
 func (s *jsonSink) fail(reply failureReply) {
 	writeReply(s.w, reply)
+}
+
+func bodyHash(body []byte) ([32]byte, bool, bool) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	if token, err := dec.Token(); err != nil || token != json.Delim('{') {
+		return [32]byte{}, false, false
+	}
+	h := sha256.New()
+	streamFalse := false
+	for dec.More() {
+		token, err := dec.Token()
+		key, isKey := token.(string)
+		var value json.RawMessage
+		if err != nil || !isKey || dec.Decode(&value) != nil {
+			return [32]byte{}, false, false
+		}
+		compact, ok := compactJSON(value)
+		if !ok {
+			return [32]byte{}, false, false
+		}
+		if key == "stream" {
+			streamFalse = string(compact) == "false"
+			continue
+		}
+		h.Write(encodeJSON(key))
+		h.Write([]byte{':'})
+		h.Write(compact)
+		h.Write([]byte{','})
+	}
+	var sum [32]byte
+	copy(sum[:], h.Sum(nil))
+	return sum, streamFalse, true
 }
