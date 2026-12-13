@@ -31,7 +31,12 @@ func estimateTokens(req Request, size int) int {
 			case "tool_use":
 				calls[b.ID] = b
 			case "tool_result":
-				inspect(b.Content, calls[b.ToolID])
+				tool := calls[b.ToolID]
+				if b.IsError {
+					tool = block{}
+				}
+				inspect(b.Content, tool)
+				delete(calls, b.ToolID)
 			case "text":
 				for _, a := range mediaAttachments(tool, b.Text) {
 					if ref, _ := reference(a.name, a.marker); ref != nil {

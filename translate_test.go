@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -156,9 +157,7 @@ func TestREPLMedia(t *testing.T) {
 			if failed {
 				t.Fatal("listen failed")
 			}
-			call, _ := json.Marshal([]Object{{"type": "tool_use", "name": "REPL", "id": "call", "input": Object{"code": test.script}}})
-			output, _ := json.Marshal([]Object{{"type": "tool_result", "tool_use_id": "call", "content": "<repl-output>\n<log>" + marker + "</log>\n<result/>\n</repl-output>"}})
-			req := Request{Messages: []Message{{"assistant", call}, {"user", output}}}
+			req := replRequest(t, test.script, "<log>"+marker+"</log>")
 			turn, err := translate(t.Context(), req, expandMedia)
 			if err != nil {
 				t.Fatal(err)
@@ -173,5 +172,106 @@ func TestREPLMedia(t *testing.T) {
 				t.Fatalf("got %d audio inputs", count)
 			}
 		})
+	}
+}
+
+const listenREPL = `self.log(await globalThis["mcp__astra-media__listen"]({path:"recording.mp3"}))`
+const watchREPL = `self.log(await globalThis['mcp__astra-media__watch']({path:"video.mp4"}))`
+
+func replRequest(t *testing.T, code, logs string) Request {
+	t.Helper()
+	call, err := json.Marshal([]Object{{"type": "tool_use", "name": "REPL", "id": "call", "input": Object{"code": code}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, err := json.Marshal([]Object{{"type": "tool_result", "tool_use_id": "call", "content": "<repl-output>\n" + logs + "\n<result/>\n</repl-output>"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return Request{Messages: []Message{{"assistant", call}, {"user", output}}}
+}
+
+func TestExpiredREPLMedia(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	for _, marker := range []string{mediaPrefix + strings.Repeat("0", 32), mediaPrefix + "incomplete"} {
+		req := replRequest(t, listenREPL, "<log>"+marker+"</log>")
+		_, err := translate(t.Context(), req, expandMedia)
+		failure, ok := err.(*APIError)
+		if !ok || failure.Status != 400 || !strings.Contains(failure.Message, "expired") || strings.Contains(failure.Message, marker) {
+			t.Fatal("expected actionable expired media error")
+		}
+	}
+}
+
+func TestHistoricalREPLMedia(t *testing.T) {
+	path := mediaFixture(t, "tone.mp3", "-f", "lavfi", "-i", "sine=duration=0.5")
+	marker, failed := mediaRequest(t, "listen", path)
+	if failed {
+		t.Fatal("listen failed")
+	}
+	req := replRequest(t, listenREPL+";"+watchREPL, "<log>"+marker+"</log>\n<log>"+mediaPrefix+strings.Repeat("0", 32)+"</log>")
+	req.Messages = append(req.Messages, Message{"assistant", json.RawMessage(`"Ready."`)}, Message{"user", json.RawMessage(`"Next."`)})
+	turn, err := translate(t.Context(), req, expandMedia)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := turn.History[1]["output"].([]Object)[0]["text"].(string)
+	if strings.Contains(text, mediaPrefix) || !strings.Contains(text, "Previous attachment unavailable.") || turn.History[2]["content"].([]Object)[0]["type"] != "input_audio" {
+		t.Fatal("missing mixed historical attachments")
+	}
+}
+
+func TestUnrelatedToolsCannotForwardMedia(t *testing.T) {
+	path := mediaFixture(t, "tone.mp3", "-f", "lavfi", "-i", "sine=duration=0.5")
+	marker, failed := mediaRequest(t, "listen", path)
+	if failed {
+		t.Fatal("listen failed")
+	}
+	for _, test := range []struct {
+		name, code string
+		failed     bool
+	}{
+		{"Read", "", false},
+		{"REPL", `self.log(await Read({file_path:"mcp__astra-media__listen"}))`, false},
+		{"REPL", "// " + listenREPL + "\nself.log(await Read({file_path:'text'}))", false},
+		{"REPL", "self.log('" + listenREPL + "')", false},
+		{"REPL", watchREPL, false},
+		{"REPL", listenREPL, true},
+	} {
+		input, _ := json.Marshal(Object{"code": test.code})
+		content, _ := json.Marshal("<repl-output><log>" + marker + "</log></repl-output>")
+		output, media, err := toolResult(t.Context(), block{Content: content, IsError: test.failed}, block{Name: test.name, Input: input}, true, expandMedia)
+		if err != nil || len(media) != 0 || strings.Contains(output[len(output)-1]["text"].(string), mediaPrefix) {
+			t.Errorf("%s leaked or expanded an unrelated marker", test.name)
+		}
+	}
+}
+
+func TestMultipleREPLAttachments(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	audio, err := markMedia(t.Context(), "listen", mediaFixture(t, "tone.mp3", "-f", "lavfi", "-i", "sine=duration=0.5"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	video, err := markMedia(t.Context(), "watch", mediaFixture(t, "video.mp4", "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=10:duration=0.5", "-c:v", "mpeg4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, logs := range []string{
+		"<log>" + video + "</log>\n<log>" + audio + "</log>",
+		"<log>" + video + "\n" + audio + "</log>",
+		"<log>[\"" + video + "\",\"" + audio + "\"]</log>",
+	} {
+		req := replRequest(t, listenREPL+";"+watchREPL, logs)
+		turn, err := translate(t.Context(), req, expandMedia)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(turn.Input) < 3 || turn.Input[0]["type"] != "text" || turn.Input[1]["type"] != "image" || turn.Input[len(turn.Input)-1]["type"] != "audio" {
+			t.Fatal("missing or reordered attachments")
+		}
+		if estimateTokens(req, 0) < 515 {
+			t.Fatal("missing attachment token estimate")
+		}
 	}
 }

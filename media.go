@@ -167,16 +167,28 @@ func markMedia(ctx context.Context, tool, path string) (string, error) {
 
 func reference(toolName, marker string) (*mediaRef, error) {
 	tool, ok := strings.CutPrefix(toolName, "mcp__astra-media__")
-	token, marked := strings.CutPrefix(strings.TrimSpace(marker), mediaPrefix)
-	if !ok || (tool != "watch" && tool != "listen") || !marked {
+	if !ok || (tool != "watch" && tool != "listen") || !strings.HasPrefix(strings.TrimSpace(marker), mediaPrefix) {
 		return nil, nil
 	}
-	invalid := errors.New("invalid or expired Astra media reference")
+	ref, err := loadMediaRef(marker)
+	if err != nil {
+		return nil, err
+	}
+	if ref.Tool != tool {
+		return nil, invalidMedia
+	}
+	return ref, nil
+}
+
+var invalidMedia = errors.New("invalid or expired Astra media reference")
+
+func loadMediaRef(marker string) (*mediaRef, error) {
+	token := strings.TrimPrefix(strings.TrimSpace(marker), mediaPrefix)
 	if len(token) != 32 {
-		return nil, invalid
+		return nil, invalidMedia
 	}
 	if _, err := hex.DecodeString(token); err != nil {
-		return nil, invalid
+		return nil, invalidMedia
 	}
 	dir, err := mediaDirectory()
 	if err != nil {
@@ -184,8 +196,8 @@ func reference(toolName, marker string) (*mediaRef, error) {
 	}
 	raw, err := os.ReadFile(filepath.Join(dir, token))
 	var ref mediaRef
-	if err != nil || json.Unmarshal(raw, &ref) != nil || ref.Tool != tool {
-		return nil, invalid
+	if err != nil || json.Unmarshal(raw, &ref) != nil {
+		return nil, invalidMedia
 	}
 	return &ref, nil
 }
@@ -251,32 +263,75 @@ func videoFrames(ctx context.Context, f *os.File, duration float64) ([]Object, e
 	return items, nil
 }
 
-type mediaAttachment struct{ name, marker string }
+type mediaAttachment struct {
+	name, marker string
+	err          error
+}
 
-var replMedia = regexp.MustCompile(`<log>\s*(astra-media:[0-9a-f]{32})\s*</log>`)
+var mediaMarker = regexp.MustCompile(mediaPrefix + `[[:alnum:]_-]+`)
+var replMediaCall = regexp.MustCompile(`(?s)//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\x60(?:\\.|[^\x60\\])*\x60|` +
+	`\bglobalThis\s*\[\s*["'](mcp__astra-media__(?:listen|watch))["']\s*\]\s*\(`)
+var replLog = regexp.MustCompile(`(?s)<log>(.*?)</log>`)
+
+func redactMedia(text string) string {
+	if !strings.Contains(text, mediaPrefix) {
+		return text
+	}
+	return mediaMarker.ReplaceAllString(text, "[media reference omitted]")
+}
 
 func mediaAttachments(call block, text string) []mediaAttachment {
 	switch call.Name {
 	case "mcp__astra-media__listen", "mcp__astra-media__watch":
-		return []mediaAttachment{{call.Name, text}}
+		return []mediaAttachment{{name: call.Name, marker: text}}
 	case "REPL":
-		var script struct{ Code string }
-		if !strings.HasPrefix(text, "<repl-output>") || json.Unmarshal(call.Input, &script) != nil {
-			return nil
+	default:
+		return nil
+	}
+	var script struct{ Code string }
+	if !strings.HasPrefix(strings.TrimSpace(text), "<repl-output>") || !strings.Contains(text, mediaPrefix) || json.Unmarshal(call.Input, &script) != nil {
+		return nil
+	}
+	tools := map[string]bool{}
+	for _, match := range replMediaCall.FindAllStringSubmatch(script.Code, -1) {
+		if match[1] != "" {
+			tools[match[1]] = true
 		}
-		var items []mediaAttachment
-		for _, match := range replMedia.FindAllStringSubmatch(text, -1) {
-			for _, tool := range []string{"mcp__astra-media__listen", "mcp__astra-media__watch"} {
-				if !strings.Contains(script.Code, tool) {
-					continue
-				}
-				if ref, _ := reference(tool, match[1]); ref != nil {
-					items = append(items, mediaAttachment{tool, match[1]})
-					break
-				}
+	}
+	if len(tools) == 0 {
+		return nil
+	}
+	var items []mediaAttachment
+	for _, log := range replLog.FindAllStringSubmatch(text, -1) {
+		body := strings.TrimSpace(log[1])
+		for _, marker := range loggedMarkers(body) {
+			ref, err := loadMediaRef(marker)
+			if err != nil {
+				items = append(items, mediaAttachment{marker: marker, err: err})
+				continue
+			}
+			name := "mcp__astra-media__" + ref.Tool
+			if tools[name] {
+				items = append(items, mediaAttachment{name: name, marker: marker})
 			}
 		}
-		return items
 	}
-	return nil
+	return items
+}
+
+func loggedMarkers(body string) []string {
+	var markers []string
+	if strings.HasPrefix(body, "[") {
+		if json.Unmarshal([]byte(body), &markers) != nil {
+			return nil
+		}
+	} else {
+		markers = strings.Fields(body)
+	}
+	for _, marker := range markers {
+		if !strings.HasPrefix(marker, mediaPrefix) {
+			return nil
+		}
+	}
+	return markers
 }

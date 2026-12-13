@@ -155,14 +155,14 @@ func translate(ctx context.Context, req Request, expand mediaExpander) (Turn, er
 				}
 				flush()
 				calls[b.ID] = b
-				turn.History = append(turn.History, Object{"type": "function_call", "call_id": b.ID, "name": clientToolName(b.Name), "arguments": string(b.Input)})
+				turn.History = append(turn.History, Object{"type": "function_call", "call_id": b.ID, "name": clientToolName(b.Name), "arguments": redactMedia(string(b.Input))})
 			case "web_search_tool_result", "tool_search_tool_result", "web_fetch_tool_result", "code_execution_tool_result", "bash_code_execution_tool_result", "text_editor_code_execution_tool_result":
 				if role != "assistant" || calls[b.ToolID].Name == "" {
 					return turn, errors.New("unmatched server tool result")
 				}
 				flush()
 				delete(calls, b.ToolID)
-				turn.History = append(turn.History, Object{"type": "function_call_output", "call_id": b.ToolID, "output": serverOutput(b.Content)})
+				turn.History = append(turn.History, Object{"type": "function_call_output", "call_id": b.ToolID, "output": redactMedia(serverOutput(b.Content))})
 			case "tool_result":
 				flush()
 				call := calls[b.ToolID]
@@ -258,12 +258,17 @@ func toolResult(ctx context.Context, b, call block, current bool, expand mediaEx
 			text := item.Text
 			if !b.IsError {
 				for _, attachment := range mediaAttachments(call, text) {
-					inputs, err := expand(ctx, attachment.name, attachment.marker)
-					if err != nil && current {
-						return nil, nil, err
+					var inputs []Object
+					err := attachment.err
+					if err == nil {
+						inputs, err = expand(ctx, attachment.name, attachment.marker)
 					}
 					if err != nil {
+						if current {
+							return nil, nil, &APIError{400, "invalid_request_error", "Media attachment unavailable: " + err.Error() + ". Run the media tool again."}
+						}
 						text = strings.ReplaceAll(text, attachment.marker, "Previous attachment unavailable.")
+						continue
 					}
 					if len(inputs) > 0 {
 						media = append(media, inputs...)
@@ -271,7 +276,7 @@ func toolResult(ctx context.Context, b, call block, current bool, expand mediaEx
 					}
 				}
 			}
-			output = append(output, Object{"type": "input_text", "text": text})
+			output = append(output, Object{"type": "input_text", "text": redactMedia(text)})
 		case "image":
 			uri, err := item.imageURL()
 			if err != nil {
