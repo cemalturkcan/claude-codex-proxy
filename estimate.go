@@ -63,6 +63,7 @@ func contentBytes(req Request) int {
 
 func estimateTokens(req Request, size int) int {
 	media := 0
+	var records []*mediaRecord
 	calls := map[string]block{}
 	var inspect func(json.RawMessage, block)
 	inspect = func(raw json.RawMessage, tool block) {
@@ -88,7 +89,7 @@ func estimateTokens(req Request, size int) int {
 			case "text":
 				for _, marker := range mediaAttachments(tool, b.Text) {
 					if record, err := loadMediaRecord(marker); err == nil {
-						media += mediaTokens(record)
+						records = append(records, record)
 					}
 				}
 			}
@@ -97,14 +98,33 @@ func estimateTokens(req Request, size int) int {
 	for _, m := range req.Messages {
 		inspect(m.Content, block{})
 	}
+	planned := make([][]float64, len(records))
+	for i, record := range records {
+		planned[i] = plannedSegments(record)
+	}
+	for i, keep := range allotAudio(planned) {
+		media += mediaTokens(records[i], planned[i][:keep])
+	}
 	return (max(size, 0)+3)/4 + media
 }
 
-func mediaTokens(record *mediaRecord) int {
-	tokens := 0
-	if record.Sound {
-		tokens += int(math.Ceil(record.Duration * 10))
+func plannedSegments(record *mediaRecord) []float64 {
+	if !record.Sound {
+		return nil
 	}
+	var segments []float64
+	for left := record.Duration - float64(record.Start); left > 0; left -= mediaSegment {
+		segments = append(segments, math.Min(left, mediaSegment))
+	}
+	return segments
+}
+
+func mediaTokens(record *mediaRecord, sent []float64) int {
+	seconds := 0.0
+	for _, s := range sent {
+		seconds += s
+	}
+	tokens := int(math.Ceil(seconds * 10))
 	if record.Tool == "watch" {
 		tokens += int(math.Ceil(record.Duration/math.Max(0.5, record.Duration/32))) * 510
 	}

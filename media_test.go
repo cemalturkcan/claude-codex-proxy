@@ -85,12 +85,7 @@ func fileHash(data []byte) string {
 
 func mark(t *testing.T, tool, path string) string {
 	t.Helper()
-	requireMediaEnv(t)
-	marker, err := markMedia(t.Context(), tool, path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return marker
+	return markFrom(t, tool, path, 0)
 }
 
 func expanded(t *testing.T, marker string) []Object {
@@ -174,6 +169,11 @@ func audioStream(t *testing.T, item Object) (codec string, channels int, bitRate
 
 func mediaRequest(t *testing.T, name, path string) (string, bool) {
 	t.Helper()
+	return mediaCall(t, name, Object{"path": path})
+}
+
+func mediaCall(t *testing.T, name string, arguments Object) (string, bool) {
+	t.Helper()
 	requireMediaEnv(t)
 	var in, out bytes.Buffer
 	encode := json.NewEncoder(&in)
@@ -181,7 +181,7 @@ func mediaRequest(t *testing.T, name, path string) (string, bool) {
 		{"jsonrpc": "2.0", "id": "init", "method": "initialize", "params": Object{"protocolVersion": "2025-11-25"}},
 		{"jsonrpc": "2.0", "method": "notifications/initialized"},
 		{"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
-		{"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": Object{"name": name, "arguments": Object{"path": path}}},
+		{"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": Object{"name": name, "arguments": arguments}},
 	} {
 		if err := encode.Encode(req); err != nil {
 			t.Fatal(err)
@@ -423,7 +423,7 @@ func TestExpansionCacheIsPrivateInCacheDir(t *testing.T) {
 	path := toneFixture(t, 1)
 	data, _ := os.ReadFile(path)
 	expanded(t, mark(t, "listen", path))
-	entry := filepath.Join(cache, "claude-codex-proxy", "expansions", fileHash(data)+"-listen-"+mediaVersion)
+	entry := filepath.Join(cache, "claude-codex-proxy", "expansions", (&mediaRecord{SHA256: fileHash(data), Tool: "listen"}).key())
 	folder, dirErr := os.Stat(entry)
 	file, err := os.Stat(filepath.Join(entry, "items.json"))
 	if err != nil || dirErr != nil || file.Mode().Perm() != 0600 || folder.Mode().Perm() != 0700 {

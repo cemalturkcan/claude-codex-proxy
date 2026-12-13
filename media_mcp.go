@@ -11,7 +11,10 @@ import (
 type mediaRequestParams struct {
 	ProtocolVersion string
 	Name            string
-	Arguments       struct{ Path string }
+	Arguments       struct {
+		Path  string
+		Start int
+	}
 }
 
 func serveMCP(in io.Reader, out io.Writer) error {
@@ -78,13 +81,16 @@ func mediaRPC(method string, params mediaRequestParams) (Object, bool) {
 	case "ping":
 		return Object{}, true
 	case "tools/list":
-		schema := Object{"type": "object", "properties": Object{"path": Object{"type": "string", "description": "Local media file path"}}, "required": []string{"path"}, "additionalProperties": false}
+		schema := Object{"type": "object", "properties": Object{
+			"path":  Object{"type": "string", "description": "Local media file path"},
+			"start": Object{"type": "integer", "minimum": 0, "description": "Second to take the audio from (default 0)"},
+		}, "required": []string{"path"}, "additionalProperties": false}
 		return Object{"tools": []Object{
 			{"name": "listen", "description": "Give Astra a local audio recording to analyze.", "inputSchema": schema},
 			{"name": "watch", "description": "Give Astra timestamped frames and sound from a local video.", "inputSchema": schema},
 		}}, true
 	case "tools/call":
-		text, err := markMedia(context.Background(), params.Name, params.Arguments.Path)
+		text, err := markMedia(context.Background(), params.Name, params.Arguments.Path, params.Arguments.Start)
 		if err != nil {
 			text = err.Error()
 		}

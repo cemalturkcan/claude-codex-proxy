@@ -84,7 +84,7 @@ func runSharedExpansion(t *testing.T) sharedRun {
 		_, err := expandMedia(first, marker)
 		firstDone <- err
 	}()
-	key := fileHash(data) + "-listen-" + mediaVersion
+	key := (&mediaRecord{SHA256: fileHash(data), Tool: "listen"}).key()
 	waitFor(t, func() bool { return flightWaiters(key) == 1 })
 	type result struct {
 		items []Object
@@ -248,9 +248,78 @@ func TestCacheUseTouchesEntry(t *testing.T) {
 	data, _ := os.ReadFile(path)
 	marker := mark(t, "listen", path)
 	expanded(t, marker)
-	dir := agedEntry(t, cache, fileHash(data)+"-listen-"+mediaVersion, 6*24*time.Hour)
+	dir := agedEntry(t, cache, (&mediaRecord{SHA256: fileHash(data), Tool: "listen"}).key(), 6*24*time.Hour)
 	expanded(t, marker)
 	if info, err := os.Stat(dir); err != nil || time.Since(info.ModTime()) > time.Minute {
+		t.Fatal(err)
+	}
+}
+
+func TestRewriteDuringConversionKeepsTheVerifiedRecording(t *testing.T) {
+	_, cache, _ := mediaEnv(t)
+	path := toneFixture(t, 1)
+	other := mediaFixture(t, "other.wav", "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=8000:duration=1", "-c:a", "pcm_u8")
+	original, _ := os.ReadFile(path)
+	replacement, _ := os.ReadFile(other)
+	if len(original) != len(replacement) {
+		t.Fatal("fixtures differ in size")
+	}
+	marker := mark(t, "listen", path)
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	want := string(encodeJSON(expanded(t, marker)))
+	t.Setenv("XDG_CACHE_HOME", cache)
+	gate := make(chan struct{})
+	counter := countMediaRuns(t, gate)
+	done := make(chan error, 1)
+	go func() {
+		_, err := expandMedia(t.Context(), marker)
+		done <- err
+	}()
+	waitFor(t, func() bool { return counter.ffmpeg.Load() > 0 })
+	err := os.WriteFile(path, replacement, 0600)
+	close(gate)
+	if err != nil || <-done != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(encodeJSON(expanded(t, marker))); got != want {
+		t.Fatal("the cache holds other content under the recorded digest")
+	}
+}
+
+func TestExpansionEntryHoldsNoSourceCopy(t *testing.T) {
+	_, cache, _ := mediaEnv(t)
+	path := toneFixture(t, 1)
+	data, _ := os.ReadFile(path)
+	expanded(t, mark(t, "listen", path))
+	entries, err := os.ReadDir(filepath.Join(cache, "claude-codex-proxy", "expansions", (&mediaRecord{SHA256: fileHash(data), Tool: "listen"}).key()))
+	if err != nil || len(entries) != 1 || entries[0].Name() != "items.json" {
+		t.Fatal(err, entries)
+	}
+}
+
+func TestChangedSourceLeavesNothingInTheCache(t *testing.T) {
+	_, cache, _ := mediaEnv(t)
+	path := toneFixture(t, 1)
+	marker := mark(t, "listen", path)
+	data, _ := os.ReadFile(path)
+	data[len(data)-1] ^= 0xff
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	expandMedia(t.Context(), marker)
+	if entries := cacheEntries(t, cache); len(entries) != 0 {
+		t.Fatal(entries)
+	}
+}
+
+func TestExpansionLeavesOldEntriesToTheGateway(t *testing.T) {
+	_, cache, _ := mediaEnv(t)
+	dir := agedEntry(t, cache, "old-listen-"+mediaVersion, 8*24*time.Hour)
+	expanded(t, mark(t, "listen", toneFixture(t, 1)))
+	if _, err := os.Stat(dir); err != nil {
 		t.Fatal(err)
 	}
 }

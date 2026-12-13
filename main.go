@@ -45,6 +45,7 @@ func serve() error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	cleanMediaCache(time.Now())
 	auth := DefaultAuthStore(ctx)
 	gateway := NewGateway(ctx, auth, NewBackend(ctx, auth, gatewayHTTPClient(), backendBaseURL()), expandMedia)
 	server := &http.Server{Handler: gateway, BaseContext: func(net.Listener) context.Context { return ctx }, ReadHeaderTimeout: 30 * time.Second}

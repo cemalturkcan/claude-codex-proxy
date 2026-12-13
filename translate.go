@@ -175,6 +175,7 @@ type translator struct {
 	account   string
 	lite      bool
 	expand    mediaExpander
+	budget    *audioBudget
 	out       translation
 	defs      map[string]json.RawMessage
 	order     []string
@@ -203,7 +204,17 @@ func additionalTools(defs []json.RawMessage) json.RawMessage {
 }
 
 func translate(ctx context.Context, req Request, account string, lite bool, expand mediaExpander) (translation, error) {
-	t := &translator{ctx: ctx, model: req.Model, account: account, lite: lite, expand: expand, defs: map[string]json.RawMessage{},
+	budget := &audioBudget{}
+	expand = rememberExpansions(expand)
+	tr, err := translateWith(ctx, req, account, lite, expand, budget)
+	if err != nil || !budget.allot() {
+		return tr, err
+	}
+	return translateWith(ctx, req, account, lite, expand, budget)
+}
+
+func translateWith(ctx context.Context, req Request, account string, lite bool, expand mediaExpander, budget *audioBudget) (translation, error) {
+	t := &translator{ctx: ctx, model: req.Model, account: account, lite: lite, expand: expand, budget: budget, defs: map[string]json.RawMessage{},
 		announce: map[int][]string{}, announced: map[string]bool{}, results: map[string][]int{}, server: map[string]string{}}
 	if err := t.options(req); err != nil {
 		return translation{}, err
@@ -766,8 +777,9 @@ func (t *translator) attachMedia(text string, result, call block) (string, []any
 		}
 		replacement := mediaUnavailable
 		if err == nil && len(inputs) > 0 {
-			media = append(media, mediaParts(inputs)...)
-			replacement = "Media attached below."
+			sent, coverage := t.budget.fit(inputs)
+			media = append(media, mediaParts(sent)...)
+			replacement = strings.TrimSpace("Media attached below. " + coverage)
 		}
 		text = strings.ReplaceAll(text, marker, replacement)
 	}

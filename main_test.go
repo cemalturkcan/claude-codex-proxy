@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"net"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func TestMCPCommandListsMediaTools(t *testing.T) {
@@ -163,5 +165,42 @@ func TestListenRefusesASocketOfAnotherUser(t *testing.T) {
 	_, err := listenSocket(path, false)
 	if err == nil || !strings.Contains(err.Error(), "belongs to another user") {
 		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestServeStartRemovesOldExpansions(t *testing.T) {
+	_, cache, _ := mediaEnv(t)
+	t.Setenv("CODEX_HOME", t.TempDir())
+	t.Setenv("ASTRA_GATEWAY_SOCKET", filepath.Join(socketTestDir(t), "g.sock"))
+	dir := agedEntry(t, cache, "old-listen-"+mediaVersion, 8*24*time.Hour)
+	held := make(chan os.Signal, 1)
+	signal.Notify(held, syscall.SIGTERM)
+	done := make(chan error, 1)
+	go func() { done <- serve() }()
+	t.Cleanup(func() {
+		defer signal.Stop(held)
+		for {
+			syscall.Kill(os.Getpid(), syscall.SIGTERM)
+			select {
+			case <-done:
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+	})
+	waitFor(t, func() bool {
+		_, err := os.Stat(dir)
+		return os.IsNotExist(err)
+	})
+}
+
+func TestMCPCommandLeavesOldExpansions(t *testing.T) {
+	_, cache, _ := mediaEnv(t)
+	dir := agedEntry(t, cache, "old-listen-"+mediaVersion, 8*24*time.Hour)
+	if err := run([]string{"mcp"}, strings.NewReader("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n"), &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatal(err)
 	}
 }

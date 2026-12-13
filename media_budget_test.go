@@ -1,0 +1,251 @@
+package main
+
+import (
+	"encoding/json"
+	"math"
+	"strings"
+	"testing"
+)
+
+const audioOmitted = "[Audio omitted to fit the combined audio limit.]"
+
+func markFrom(t *testing.T, tool, path string, start int) string {
+	t.Helper()
+	requireMediaEnv(t)
+	marker, err := markMedia(t.Context(), tool, path, start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return marker
+}
+
+func listenRequest(t *testing.T, markers ...string) Request {
+	t.Helper()
+	req := Request{Model: "gpt-6.3-astra"}
+	for i, marker := range markers {
+		id := "call" + string(rune('a'+i))
+		call, _ := json.Marshal([]Object{{"type": "tool_use", "name": "mcp__astra-media__listen", "id": id, "input": Object{}}})
+		result, _ := json.Marshal([]Object{{"type": "tool_result", "tool_use_id": id, "content": marker}})
+		req.Messages = append(req.Messages, Message{"assistant", call}, Message{"user", result})
+	}
+	return req
+}
+
+type sentPart struct {
+	Type, Text, ImageURL, AudioURL string
+}
+
+func sentParts(t *testing.T, input string) []sentPart {
+	t.Helper()
+	var items []struct {
+		Type, Role string
+		Content    []struct {
+			Type     string
+			Text     string
+			ImageURL string `json:"image_url"`
+			AudioURL string `json:"audio_url"`
+		}
+	}
+	if err := json.Unmarshal([]byte(input), &items); err != nil {
+		t.Fatal(err)
+	}
+	var parts []sentPart
+	for _, item := range items {
+		if item.Type == "message" && item.Role == "user" {
+			for _, c := range item.Content {
+				parts = append(parts, sentPart{c.Type, c.Text, c.ImageURL, c.AudioURL})
+			}
+		}
+	}
+	return parts
+}
+
+func sentAudio(t *testing.T, input string) []Object {
+	t.Helper()
+	var audio []Object
+	for _, p := range sentParts(t, input) {
+		if p.Type == "input_audio" {
+			audio = append(audio, Object{"url": p.AudioURL})
+		}
+	}
+	return audio
+}
+
+func sentTexts(t *testing.T, input string, text string) int {
+	t.Helper()
+	n := 0
+	for _, p := range sentParts(t, input) {
+		if p.Type == "input_text" && p.Text == text {
+			n++
+		}
+	}
+	return n
+}
+
+func sentSeconds(t *testing.T, input string) float64 {
+	t.Helper()
+	total := 0.0
+	for _, audio := range sentAudio(t, input) {
+		total += audioSeconds(t, audio)
+	}
+	return total
+}
+
+func TestBudgetSendsBothSegmentsOfA1370SecondRecording(t *testing.T) {
+	mediaEnv(t)
+	input := mediaInput(t, listenRequest(t, mark(t, "listen", toneFixture(t, 1370))))
+	if got := len(sentAudio(t, input)); got != 2 {
+		t.Fatalf("%d audio parts", got)
+	}
+}
+
+func TestBudgetSendsOnlyTheFirstSegmentOfA1500SecondRecording(t *testing.T) {
+	mediaEnv(t)
+	input := mediaInput(t, listenRequest(t, mark(t, "listen", toneFixture(t, 1500))))
+	if got := sentSeconds(t, input); math.Abs(got-mediaSegment) > 1 {
+		t.Fatalf("%v s sent", got)
+	}
+}
+
+func TestBudgetCoverageIsInTheToolOutput(t *testing.T) {
+	mediaEnv(t)
+	input := mediaInput(t, listenRequest(t, mark(t, "listen", toneFixture(t, 1500))))
+	if output := toolOutputText(t, input); output != "Media attached below. Audio covers 00:00-19:50 of 25:00; call again with start=1190 for a later part." {
+		t.Fatal(output)
+	}
+}
+
+func TestBudgetNotesThePartiallyOmittedRecordingOnce(t *testing.T) {
+	mediaEnv(t)
+	input := mediaInput(t, listenRequest(t, mark(t, "listen", toneFixture(t, 1500))))
+	if got := sentTexts(t, input, audioOmitted); got != 1 {
+		t.Fatalf("%d notes", got)
+	}
+}
+
+func TestBudgetKeepsTheNewerRecordingWhole(t *testing.T) {
+	mediaEnv(t)
+	older, newer := mark(t, "listen", toneFixture(t, 700)), mark(t, "listen", toneFixture(t, 800))
+	if got := sentSeconds(t, mediaInput(t, listenRequest(t, older, newer))); math.Abs(got-800) > 1 {
+		t.Fatalf("%v s sent", got)
+	}
+}
+
+func TestBudgetReplacesTheOlderRecordingWithTheNote(t *testing.T) {
+	mediaEnv(t)
+	older, newer := mark(t, "listen", toneFixture(t, 700)), mark(t, "listen", toneFixture(t, 800))
+	if got := sentTexts(t, mediaInput(t, listenRequest(t, older, newer)), audioOmitted); got != 1 {
+		t.Fatalf("%d notes", got)
+	}
+}
+
+func TestBudgetTranslatesTheSameRequestToTheSameBytes(t *testing.T) {
+	mediaEnv(t)
+	req := listenRequest(t, mark(t, "listen", toneFixture(t, 700)), mark(t, "listen", toneFixture(t, 800)))
+	if first, second := mediaInput(t, req), mediaInput(t, req); first != second {
+		t.Fatal("translations differ")
+	}
+}
+
+func TestBudgetKeepsFramesWhenAudioIsOmitted(t *testing.T) {
+	mediaEnv(t)
+	clip := mark(t, "watch", mediaFixture(t, "clip.mp4", "-f", "lavfi", "-i", "testsrc2=size=32x24:rate=10:duration=1", "-f", "lavfi", "-i", "sine=sample_rate=8000:duration=100", "-c:v", "mpeg4"))
+	req := listenRequest(t, clip, mark(t, "listen", toneFixture(t, 1300)))
+	req.Messages[0].Content = json.RawMessage(strings.Replace(string(req.Messages[0].Content), "listen", "watch", 1))
+	images := 0
+	for _, p := range sentParts(t, mediaInput(t, req)) {
+		if p.Type == "input_image" {
+			images++
+		}
+	}
+	if images == 0 {
+		t.Fatal("frames dropped")
+	}
+}
+
+func TestBudgetOmitsTheOlderVideoSound(t *testing.T) {
+	mediaEnv(t)
+	clip := mark(t, "watch", mediaFixture(t, "clip.mp4", "-f", "lavfi", "-i", "testsrc2=size=32x24:rate=10:duration=1", "-f", "lavfi", "-i", "sine=sample_rate=8000:duration=100", "-c:v", "mpeg4"))
+	req := listenRequest(t, clip, mark(t, "listen", toneFixture(t, 1300)))
+	req.Messages[0].Content = json.RawMessage(strings.Replace(string(req.Messages[0].Content), "listen", "watch", 1))
+	if got := sentTexts(t, mediaInput(t, req), audioOmitted); got != 1 {
+		t.Fatalf("%d notes", got)
+	}
+}
+
+func TestStartSendsTheRemainingAudio(t *testing.T) {
+	mediaEnv(t)
+	input := mediaInput(t, listenRequest(t, markFrom(t, "listen", toneFixture(t, 1500), 1190)))
+	if got := sentSeconds(t, input); math.Abs(got-310) > 1 {
+		t.Fatalf("%v s sent", got)
+	}
+}
+
+func TestStartLabelsTheAbsoluteOffset(t *testing.T) {
+	mediaEnv(t)
+	input := mediaInput(t, listenRequest(t, markFrom(t, "listen", toneFixture(t, 1500), 1190)))
+	if got := sentTexts(t, input, "Audio part 1/1, starts at 19:50"); got != 1 {
+		t.Fatal(sentParts(t, input)[0].Text)
+	}
+}
+
+func TestStartIsPartOfTheExpansionKey(t *testing.T) {
+	mediaEnv(t)
+	path := toneFixture(t, 1500)
+	expanded(t, mark(t, "listen", path))
+	total := 0.0
+	for _, audio := range itemsOf(expanded(t, markFrom(t, "listen", path, 1190)), "audio") {
+		total += audioSeconds(t, audio)
+	}
+	if math.Abs(total-310) > 1 {
+		t.Fatalf("%v s", total)
+	}
+}
+
+func TestStartIsStoredInTheRecord(t *testing.T) {
+	mediaEnv(t)
+	record, err := loadMediaRecord(markFrom(t, "listen", toneFixture(t, 3), 2))
+	if err != nil || record.Start != 2 {
+		t.Fatal(err, record)
+	}
+}
+
+func TestStartAtTheEndIsAToolError(t *testing.T) {
+	mediaEnv(t)
+	if text, failed := mediaCall(t, "listen", Object{"path": toneFixture(t, 3), "start": 3}); !failed {
+		t.Fatal(text)
+	}
+}
+
+func TestNegativeStartIsAToolError(t *testing.T) {
+	mediaEnv(t)
+	if text, failed := mediaCall(t, "listen", Object{"path": toneFixture(t, 3), "start": -1}); !failed {
+		t.Fatal(text)
+	}
+}
+
+func TestStartFromTheToolCallIsStored(t *testing.T) {
+	mediaEnv(t)
+	marker, failed := mediaCall(t, "listen", Object{"path": toneFixture(t, 3), "start": 2})
+	record, err := loadMediaRecord(marker)
+	if failed || err != nil || record.Start != 2 {
+		t.Fatal(marker, err)
+	}
+}
+
+func TestToolSchemaOffersStart(t *testing.T) {
+	result, _ := mediaRPC("tools/list", mediaRequestParams{})
+	for _, tool := range result["tools"].([]Object) {
+		properties := tool["inputSchema"].(Object)["properties"].(Object)
+		if start, ok := properties["start"].(Object); !ok || start["type"] != "integer" {
+			t.Fatal(tool["name"], properties)
+		}
+	}
+}
+
+func TestEstimateCountsOnlySentAudio(t *testing.T) {
+	mediaEnv(t)
+	if got := estimateTokens(listenRequest(t, mark(t, "listen", toneFixture(t, 1500))), 0); got != mediaSegment*10 {
+		t.Fatal(got)
+	}
+}

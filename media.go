@@ -28,11 +28,13 @@ import (
 const (
 	mediaPrefix        = "astra-media:"
 	mediaUnavailable   = "[media no longer available]"
-	mediaVersion       = "v1"
+	mediaVersion       = "v2"
 	mediaSegment       = 1190
 	maxAudioSeconds    = 20 * 60
 	maxAudioBytes      = 50 << 20
 	mediaCacheLifetime = 7 * 24 * time.Hour
+	audioBudgetSeconds = 1380
+	audioOmittedNote   = "[Audio omitted to fit the combined audio limit.]"
 )
 
 type mediaRecord struct {
@@ -43,6 +45,11 @@ type mediaRecord struct {
 	SHA256   string    `json:"sha256"`
 	Duration float64   `json:"duration"`
 	Sound    bool      `json:"sound"`
+	Start    int       `json:"start"`
+}
+
+func (r *mediaRecord) key() string {
+	return fmt.Sprintf("%s-%s-%d-%s", r.SHA256, r.Tool, r.Start, mediaVersion)
 }
 
 var (
@@ -50,7 +57,6 @@ var (
 	mediaExec           = exec.CommandContext
 	mediaMarkerPattern  = regexp.MustCompile(`astra-media:[0-9a-f]{32}\b`)
 	mediaMarkerText     = regexp.MustCompile(mediaPrefix + `[[:alnum:]_-]+`)
-	mediaCleanup        sync.Once
 )
 
 func privateDir(env, fallback, name string) (string, error) {
@@ -194,9 +200,12 @@ func packetDuration(ctx context.Context, f *os.File, streams map[int]bool) (floa
 	return last - first, nil
 }
 
-func markMedia(ctx context.Context, tool, path string) (string, error) {
+func markMedia(ctx context.Context, tool, path string, start int) (string, error) {
 	if tool != "watch" && tool != "listen" {
 		return "", errors.New("unknown media tool")
+	}
+	if start < 0 {
+		return "", errors.New("start must be zero or more seconds")
 	}
 	path, err := filepath.Abs(path)
 	if err != nil {
@@ -217,11 +226,14 @@ func markMedia(ctx context.Context, tool, path string) (string, error) {
 	if tool == "listen" && !probe.sound {
 		return "", errors.New("listen requires an audio stream")
 	}
+	if float64(start) >= probe.duration {
+		return "", fmt.Errorf("start must be before the end of the media at %s", mediaClock(probe.duration))
+	}
 	info, err := f.Stat()
 	if err != nil {
 		return "", err
 	}
-	record := mediaRecord{Tool: tool, Path: path, Size: info.Size(), MTime: info.ModTime(), Duration: probe.duration, Sound: probe.sound}
+	record := mediaRecord{Tool: tool, Path: path, Size: info.Size(), MTime: info.ModTime(), Duration: probe.duration, Sound: probe.sound, Start: start}
 	if record.SHA256, err = mediaHash(f); err != nil {
 		return "", err
 	}
@@ -263,7 +275,6 @@ func loadMediaRecord(marker string) (*mediaRecord, error) {
 }
 
 func expandMedia(ctx context.Context, marker string) ([]Object, error) {
-	mediaCleanup.Do(func() { cleanMediaCache(time.Now()) })
 	record, err := loadMediaRecord(marker)
 	if err != nil {
 		return nil, err
@@ -272,7 +283,7 @@ func expandMedia(ctx context.Context, marker string) ([]Object, error) {
 	if err != nil {
 		return nil, err
 	}
-	key := record.SHA256 + "-" + record.Tool + "-" + mediaVersion
+	key := record.key()
 	entry := filepath.Join(cache, key)
 	if items, ok := loadExpansion(entry); ok {
 		return items, nil
@@ -362,22 +373,11 @@ func expandRecord(ctx context.Context, record *mediaRecord, cache, key string) (
 	if items, ok := loadExpansion(entry); ok {
 		return items, nil
 	}
-	f, err := openMedia(record.Path)
-	if err != nil {
-		return nil, errMediaUnavailable
-	}
-	defer f.Close()
-	if info, err := f.Stat(); err != nil || info.Size() != record.Size {
-		return nil, errMediaUnavailable
-	}
-	if hash, err := mediaHash(f); err != nil || hash != record.SHA256 {
-		return nil, errMediaUnavailable
-	}
 	tmp, err := os.MkdirTemp(cache, "."+key+"-")
 	if err != nil {
 		return nil, err
 	}
-	items, err := writeExpansion(ctx, f, record, tmp)
+	items, err := expandVerified(ctx, record, tmp)
 	if err == nil {
 		err = os.Rename(tmp, entry)
 	}
@@ -389,6 +389,42 @@ func expandRecord(ctx context.Context, record *mediaRecord, cache, key string) (
 		return nil, err
 	}
 	return items, nil
+}
+
+func expandVerified(ctx context.Context, record *mediaRecord, dir string) ([]Object, error) {
+	path := filepath.Join(dir, "source")
+	source, err := verifiedCopy(record, path)
+	defer os.Remove(path)
+	if err != nil {
+		return nil, err
+	}
+	defer source.Close()
+	return writeExpansion(ctx, source, record, dir)
+}
+
+func verifiedCopy(record *mediaRecord, path string) (*os.File, error) {
+	f, err := openMedia(record.Path)
+	if err != nil {
+		return nil, errMediaUnavailable
+	}
+	defer f.Close()
+	if info, err := f.Stat(); err != nil || info.Size() != record.Size {
+		return nil, errMediaUnavailable
+	}
+	copied, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return nil, err
+	}
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(copied, h), io.LimitReader(f, record.Size+1))
+	if err == nil && (n != record.Size || hex.EncodeToString(h.Sum(nil)) != record.SHA256) {
+		err = errMediaUnavailable
+	}
+	if err != nil {
+		copied.Close()
+		return nil, err
+	}
+	return copied, nil
 }
 
 func writeExpansion(ctx context.Context, f *os.File, record *mediaRecord, dir string) ([]Object, error) {
@@ -405,7 +441,7 @@ func writeExpansion(ctx context.Context, f *os.File, record *mediaRecord, dir st
 		if err := os.Mkdir(work, 0700); err != nil {
 			return nil, err
 		}
-		audio, err := audioParts(ctx, f, work)
+		audio, err := audioParts(ctx, f, record, work)
 		if err != nil {
 			return nil, err
 		}
@@ -432,9 +468,14 @@ func mediaData(kind, mime string, data []byte) Object {
 	return Object{"type": kind, "url": "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)}
 }
 
-func audioParts(ctx context.Context, f *os.File, dir string) ([]Object, error) {
+func mediaClock(seconds float64) string {
+	whole := int(seconds)
+	return fmt.Sprintf("%02d:%02d", whole/60, whole%60)
+}
+
+func audioParts(ctx context.Context, f *os.File, record *mediaRecord, dir string) ([]Object, error) {
 	list := filepath.Join(dir, "parts.csv")
-	_, err := runMedia(ctx, f, "ffmpeg", "-nostdin", "-map", "0:a:0", "-map_metadata", "-1", "-ac", "1", "-c:a", "libmp3lame", "-b:a", "64k",
+	_, err := runMedia(ctx, f, "ffmpeg", "-nostdin", "-ss", strconv.Itoa(record.Start), "-map", "0:a:0", "-map_metadata", "-1", "-ac", "1", "-c:a", "libmp3lame", "-b:a", "64k",
 		"-f", "segment", "-segment_time", strconv.Itoa(mediaSegment), "-segment_format", "mp3", "-reset_timestamps", "1",
 		"-segment_list", list, "-segment_list_type", "csv", filepath.Join(dir, "part-%03d.mp3"))
 	if err != nil {
@@ -457,40 +498,42 @@ func audioParts(ctx context.Context, f *os.File, dir string) ([]Object, error) {
 		if err != nil {
 			return nil, errors.New("could not encode audio")
 		}
-		data, err := verifiedAudio(ctx, filepath.Join(dir, row[0]))
+		data, seconds, err := verifiedAudio(ctx, filepath.Join(dir, row[0]))
 		if err != nil {
 			return nil, err
 		}
-		if len(rows) > 1 {
-			seconds := int(start)
-			items = append(items, Object{"type": "text", "text": fmt.Sprintf("Audio part %d/%d, starts at %02d:%02d", i+1, len(rows), seconds/60, seconds%60)})
+		start += float64(record.Start)
+		if len(rows) > 1 || record.Start > 0 {
+			items = append(items, Object{"type": "text", "text": fmt.Sprintf("Audio part %d/%d, starts at %s", i+1, len(rows), mediaClock(start))})
 		}
-		items = append(items, mediaData("audio", "audio/mpeg", data))
+		audio := mediaData("audio", "audio/mpeg", data)
+		audio["start"], audio["seconds"], audio["duration"] = start, seconds, record.Duration
+		items = append(items, audio)
 	}
 	return items, nil
 }
 
-func verifiedAudio(ctx context.Context, path string) ([]byte, error) {
+func verifiedAudio(ctx context.Context, path string) ([]byte, float64, error) {
 	f, err := openMedia(path)
 	if err != nil {
-		return nil, errors.New("could not encode audio")
+		return nil, 0, errors.New("could not encode audio")
 	}
 	defer f.Close()
 	probe, err := probeMedia(ctx, f)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if !probe.sound || probe.duration > maxAudioSeconds {
-		return nil, errors.New("encoded audio part exceeds the audio duration limit")
+		return nil, 0, errors.New("encoded audio part exceeds the audio duration limit")
 	}
 	data, err := io.ReadAll(io.NewSectionReader(f, 0, maxAudioBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if len(data) > maxAudioBytes {
-		return nil, errors.New("encoded audio part exceeds the audio size limit")
+		return nil, 0, errors.New("encoded audio part exceeds the audio size limit")
 	}
-	return data, nil
+	return data, probe.duration, nil
 }
 
 func videoFrames(ctx context.Context, f *os.File, duration float64) ([]Object, error) {
@@ -536,4 +579,109 @@ func mediaAttachments(call block, text string) []string {
 		}
 	}
 	return markers
+}
+
+type audioBudget struct {
+	recordings [][]float64
+	keep       []int
+	next       int
+}
+
+func rememberExpansions(expand mediaExpander) mediaExpander {
+	if expand == nil {
+		return nil
+	}
+	type expansion struct {
+		items []Object
+		err   error
+	}
+	seen := map[string]expansion{}
+	return func(ctx context.Context, marker string) ([]Object, error) {
+		if e, ok := seen[marker]; ok {
+			return e.items, e.err
+		}
+		items, err := expand(ctx, marker)
+		seen[marker] = expansion{items, err}
+		return items, err
+	}
+}
+
+func (b *audioBudget) fit(items []Object) ([]Object, string) {
+	if b.keep == nil {
+		var seconds []float64
+		for _, item := range items {
+			if item["type"] == "audio" {
+				s, _ := item["seconds"].(float64)
+				seconds = append(seconds, s)
+			}
+		}
+		b.recordings = append(b.recordings, seconds)
+		return items, ""
+	}
+	keep := b.keep[b.next]
+	b.next++
+	return omitAudio(items, keep)
+}
+
+func (b *audioBudget) allot() bool {
+	total := 0.0
+	for _, seconds := range b.recordings {
+		for _, s := range seconds {
+			total += s
+		}
+	}
+	if total <= audioBudgetSeconds {
+		return false
+	}
+	b.keep = allotAudio(b.recordings)
+	return true
+}
+
+func allotAudio(recordings [][]float64) []int {
+	keep := make([]int, len(recordings))
+	left := float64(audioBudgetSeconds)
+	for i := len(recordings) - 1; i >= 0; i-- {
+		for _, s := range recordings[i] {
+			if s > left {
+				break
+			}
+			left -= s
+			keep[i]++
+		}
+	}
+	return keep
+}
+
+func omitAudio(items []Object, keep int) ([]Object, string) {
+	var out []Object
+	var first, omitted Object
+	segment := 0
+	for _, item := range items {
+		if item["type"] != "audio" {
+			out = append(out, item)
+			continue
+		}
+		segment++
+		if segment <= keep {
+			if first == nil {
+				first = item
+			}
+			out = append(out, item)
+			continue
+		}
+		if len(out) > 0 && out[len(out)-1]["type"] == "text" {
+			out = out[:len(out)-1]
+		}
+		if omitted == nil {
+			omitted = item
+			out = append(out, Object{"type": "text", "text": audioOmittedNote})
+		}
+	}
+	if first == nil || omitted == nil {
+		return out, ""
+	}
+	from, _ := first["start"].(float64)
+	to, _ := omitted["start"].(float64)
+	duration, _ := omitted["duration"].(float64)
+	return out, fmt.Sprintf("Audio covers %s-%s of %s; call again with start=%d for a later part.", mediaClock(from), mediaClock(to), mediaClock(duration), int(to))
 }
