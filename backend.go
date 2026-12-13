@@ -165,7 +165,7 @@ func (b *Backend) Shape(ctx context.Context, pin Identity, slug string) (modelSh
 			return shape, nil
 		}
 		if fresh || attempt > 0 {
-			return modelShape{}, &APIError{404, "not_found_error", "Model " + slug + " is not available for this ChatGPT account."}
+			return modelShape{}, modelUnavailable(slug)
 		}
 	}
 }
@@ -648,10 +648,10 @@ func (s *responseStream) handle(data string) (streamState, error) {
 			Error json.RawMessage `json:"error"`
 		}
 		json.Unmarshal(ev.Response, &response)
-		return streaming, &backendFailure{code: errorCode(response.Error)}
+		return streaming, readWireError(fromFailed, response.Error)
 	case "error":
-		failure := &backendFailure{code: errorCode(ev.Error)}
-		if slices.Contains(terminalEventCodes, failure.code) {
+		failure := readWireError(fromEvent, ev.Error)
+		if failure.has(terminalEventCodes...) != "" {
 			return streaming, failure
 		}
 		s.remembered = failure

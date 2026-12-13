@@ -32,10 +32,13 @@ var (
 )
 
 type clock interface {
+	Now() time.Time
 	After(time.Duration) (<-chan time.Time, func())
 }
 
 type realClock struct{}
+
+func (realClock) Now() time.Time { return time.Now() }
 
 func (realClock) After(d time.Duration) (<-chan time.Time, func()) {
 	timer := time.NewTimer(d)
@@ -92,6 +95,13 @@ func writeFailure(w http.ResponseWriter, err *APIError) {
 	writeJSON(w, err.Status, errorJSON(err.Kind, err.Message))
 }
 
+func writeReply(w http.ResponseWriter, reply failureReply) {
+	for name, values := range reply.header {
+		w.Header()[name] = values
+	}
+	writeFailure(w, reply.APIError)
+}
+
 func readBody(r *http.Request) ([]byte, error) {
 	var reader io.Reader = r.Body
 	if strings.EqualFold(r.Header.Get("Content-Encoding"), "gzip") {
@@ -122,7 +132,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	body, err := readBody(r)
 	if err != nil {
-		writeFailure(w, classify(err, 0))
+		writeReply(w, classify(err, failureContext{now: g.clock.Now()}))
 		return
 	}
 	var req Request
@@ -169,9 +179,9 @@ func (g *Gateway) messages(w http.ResponseWriter, r *http.Request, req Request, 
 		g.logger.Printf("astra: client left before the response finished")
 		return
 	}
-	apiErr := classify(err, estimate)
-	g.logger.Printf("astra: %d %s", apiErr.Status, apiErr.Kind)
-	x.sink.fail(apiErr)
+	reply := classify(err, failureContext{estimate: estimate, model: req.Model, now: g.clock.Now()})
+	g.logger.Printf("astra: %d %s", reply.Status, reply.Kind)
+	x.sink.fail(reply)
 }
 
 type exchange struct {
@@ -236,13 +246,13 @@ func (x *exchange) run() error {
 			if errors.As(err, &failure) && refreshesModels(failure) {
 				x.g.backend.staleModels(x.pin)
 			}
-			return err
+			return withTool(err, body)
 		}
 		rs := newResponseStream(x.sink, x.account, x.req.Model)
 		state, err := x.consume(stream, rs)
 		stream.close()
 		if err != nil {
-			return err
+			return withTool(err, body)
 		}
 		for reason, count := range rs.removed {
 			x.g.logger.Printf("astra: backend removed %d reasoning items (%s)", count, reason)
@@ -262,6 +272,14 @@ func (x *exchange) run() error {
 		}
 		input = append(append([]json.RawMessage{}, input...), rs.appended...)
 	}
+}
+
+func withTool(err error, body []byte) error {
+	var failure *backendFailure
+	if errors.As(err, &failure) {
+		failure.nameTool(body)
+	}
+	return err
 }
 
 func stopReason(rs *responseStream) string {
@@ -349,7 +367,7 @@ type messageSink interface {
 	ping() error
 	wrote() bool
 	finish(stop string, usage anthropicUsage) error
-	fail(err *APIError)
+	fail(reply failureReply)
 }
 
 type messageJSON struct {
@@ -523,16 +541,16 @@ func (s *sseSink) finish(stop string, usage anthropicUsage) error {
 	return err
 }
 
-func (s *sseSink) fail(err *APIError) {
+func (s *sseSink) fail(reply failureReply) {
 	if !s.started {
-		writeFailure(s.w, err)
+		writeReply(s.w, reply)
 		return
 	}
-	kind := err.Kind
-	if err.Status != 500 && err.Status != 529 {
+	kind := reply.Kind
+	if !reply.retryable() {
 		kind = "invalid_request_error"
 	}
-	s.send("error", errorJSON(kind, err.Message))
+	s.send("error", errorJSON(kind, reply.Message))
 }
 
 type jsonSink struct {
@@ -588,6 +606,6 @@ func (s *jsonSink) finish(stop string, usage anthropicUsage) error {
 	return nil
 }
 
-func (s *jsonSink) fail(err *APIError) {
-	writeFailure(s.w, err)
+func (s *jsonSink) fail(reply failureReply) {
+	writeReply(s.w, reply)
 }

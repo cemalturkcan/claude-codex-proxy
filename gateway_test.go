@@ -395,9 +395,9 @@ func TestBackend401IsRecoveredThenLoginExpired(t *testing.T) {
 	}
 }
 
-func TestOtherBackendHTTPFailureIsAPIError(t *testing.T) {
-	env := newTestEnv(t, status(403, `{"error":{"code":"some_denial","message":"private text"}}`))
-	wantFailure(t, env.post(t, "/v1/messages", plainRequest), 500, "api_error", "Astra backend request failed (http 403).")
+func TestUnlistedBackendHTTPStatusIsAPIError(t *testing.T) {
+	env := newTestEnv(t, status(402, `{"error":{"code":"payment_required","message":"private text"}}`))
+	wantFailure(t, env.post(t, "/v1/messages", plainRequest), 500, "api_error", "Astra backend request failed (http 402).")
 }
 
 func TestBackendRedirectIsAnError(t *testing.T) {

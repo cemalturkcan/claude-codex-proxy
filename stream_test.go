@@ -236,7 +236,7 @@ func TestStreamUnknownErrorEventIsIgnoredWhenCompleted(t *testing.T) {
 
 func TestStreamRememberedErrorDecidesEOF(t *testing.T) {
 	env := newTestEnv(t, sse(`{"type":"error","error":{"type":"invalid_request_error","code":"validation_error","message":"No tool output found"}}`))
-	wantFailure(t, env.post(t, "/v1/messages", plainRequest), 500, "api_error", "Astra backend request failed (validation_error).")
+	wantFailure(t, env.post(t, "/v1/messages", plainRequest), 400, "invalid_request_error", "error event: validation_error")
 }
 
 func TestStreamUnknownOutputItemsAreIgnored(t *testing.T) {

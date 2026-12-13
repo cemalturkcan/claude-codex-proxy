@@ -162,11 +162,26 @@ type fakeTimer struct {
 
 type fakeClock struct {
 	mu     sync.Mutex
+	now    time.Time
 	timers []*fakeTimer
 	added  chan struct{}
 }
 
-func newFakeClock() *fakeClock { return &fakeClock{added: make(chan struct{}, 1024)} }
+var testNow = time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+
+func newFakeClock() *fakeClock { return &fakeClock{now: testNow, added: make(chan struct{}, 1024)} }
+
+func (f *fakeClock) Now() time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.now
+}
+
+func (f *fakeClock) advance(d time.Duration) {
+	f.mu.Lock()
+	f.now = f.now.Add(d)
+	f.mu.Unlock()
+}
 
 func (f *fakeClock) After(d time.Duration) (<-chan time.Time, func()) {
 	timer := &fakeTimer{d: d, c: make(chan time.Time, 1)}
