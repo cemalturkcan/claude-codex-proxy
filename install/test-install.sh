@@ -186,8 +186,9 @@ chmod 0700 "$HOME/.claude/skills/astra-bridge"
 printf 'export const old = 18463\n' >"$HOME/.claude/skills/astra-bridge/hooks/register.js"
 printf '{"modules":["./register.js"]}\n' >"$HOME/.claude/skills/astra-bridge/hooks/hooks.json"
 printf '{"name":"astra-bridge","version":"1.0.0"}\n' >"$HOME/.claude/skills/astra-bridge/.claude-plugin/plugin.json"
-printf -- '---\nname: astra\nmodel: gpt-6.3-astra\n---\n\nOld agent text.\n' >"$HOME/.claude/agents/astra.md"
-chmod 0600 "$HOME/.claude/agents/astra.md"
+printf -- '---\nname: astra-reviewer\nmodel: gpt-6.3-astra\n---\n\nOwner agent text.\n' >"$HOME/.claude/agents/astra-reviewer.md"
+chmod 0600 "$HOME/.claude/agents/astra-reviewer.md"
+cp -a "$HOME/.claude/agents" "$scratch/agents-before"
 python3 -I - "$HOME" "$old_binary" <<'PY'
 import json, os, sys
 home, old_binary = sys.argv[1], sys.argv[2]
@@ -258,6 +259,7 @@ snapshot >"$before"
 cp -a "$HOME/.claude/settings.json" "$scratch/settings-before.json"
 
 same_as_before() { snapshot | cmp -s - "$before"; }
+agents_untouched() { diff -r -- "$scratch/agents-before" "$HOME/.claude/agents" >/dev/null; }
 log_has() { grep -qxF -- "$1" "$STUB_LOG"; }
 latest_backup() {
   local dir newest=""
@@ -301,7 +303,7 @@ check "the socket is mode 600" test "$(stat -c %a "$socket" 2>/dev/null)" = 600
 check "the installed plugin carries the commit" grep -qxF "const version = \"$commit\"" "$HOME/.claude/skills/astra-bridge/hooks/route.js"
 check "the old plugin files are gone from the installed copy" test ! -e "$HOME/.claude/skills/astra-bridge/hooks/register.js"
 check "the MCP entry was replaced with claude mcp" eval 'log_has "claude mcp remove astra-media -s user" && log_has "claude mcp add -s user astra-media -- $binary mcp"'
-check "the agent file is the repo's agent" cmp -s "$clone/install/astra.md" "$HOME/.claude/agents/astra.md"
+check "the install leaves ~/.claude/agents untouched" agents_untouched
 check "settings: ANTHROPIC_BASE_URL removed" test "$(settings_value env/ANTHROPIC_BASE_URL)" = '"<absent>"'
 check "settings: context tokens set" test "$(settings_value env/CLAUDE_CODE_MAX_CONTEXT_TOKENS)" = '"828400"'
 check "settings: Code Mode untouched" test "$(settings_value env/CLAUDE_CODE_EXPERIMENTAL_CODE_MODE)" = '"1"'
@@ -334,6 +336,7 @@ echo "== restore"
 : >"$STUB_LOG"
 if out=$(bash "$backup/restore.sh" 2>&1); then ok "restore.sh exits 0"; else bad "restore.sh exits 0"; printf '%s\n' "$out"; fi
 check "every file is byte-identical to before the install" same_as_before
+check "restore leaves ~/.claude/agents untouched" agents_untouched
 check "restore re-added the old MCP entry with claude mcp" log_has "claude mcp add -s user astra-media -- $old_binary mcp"
 check "restore restarted the unit" log_has "systemctl --user restart claude-codex-proxy.service"
 check "restore copies neither claude.json nor settings.json back" bash -c '! grep -qE "^put_back (claude|settings)\.json" "$1"' _ "$backup/restore.sh"

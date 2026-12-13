@@ -22,7 +22,6 @@ wants_link="$unit_dir/default.target.wants/$name.service"
 settings="$HOME/.claude/settings.json"
 claude_json="$HOME/.claude.json"
 plugin_dir="$HOME/.claude/skills/astra-bridge"
-agent="$HOME/.claude/agents/astra.md"
 
 say() { printf '%s\n' "$*"; }
 fail() {
@@ -285,7 +284,7 @@ put_back() {
 
 BODY
     local label
-    for label in old-binary binary unit astra-bridge astra.md; do
+    for label in old-binary binary unit astra-bridge; do
       printf 'put_back %q %q\n' "$label" "${targets[$label]}"
     done
     cat <<'BODY'
@@ -456,7 +455,6 @@ declare -A targets=(
   [settings.json]="$(realpath -m -- "$settings")"
   [claude.json]="$claude_json"
   [astra-bridge]="$plugin_dir"
-  [astra.md]="$agent"
 )
 for label in "${!targets[@]}"; do
   save "$label" "${targets[$label]}"
@@ -502,10 +500,6 @@ if user_mcp_has_entry; then
   act claude mcp remove astra-media -s user
 fi
 act claude mcp add -s user astra-media -- "$binary" mcp
-
-say "Installing the astra agent"
-act mkdir -p "$(dirname "$agent")"
-act install -m 0600 "$repo/install/astra.md" "$agent"
 
 say "Editing settings.json"
 if [ "$dry" = 1 ]; then
