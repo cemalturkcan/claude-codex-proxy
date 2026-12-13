@@ -191,7 +191,8 @@ func readBody(r *http.Request) ([]byte, error) {
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("request-id", g.newID("req_"))
 	w.Header().Set("x-astra-version", version)
-	if pin, err := g.auth.Pin(); err == nil {
+	pin, pinErr := g.auth.Pin()
+	if pinErr == nil {
 		w.Header().Set("x-astra-account", pin.Hash())
 	}
 	path := r.URL.Path
@@ -220,14 +221,17 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, []byte(threadNotFound))
 		return
 	}
-	g.messages(w, r, parsed)
+	if pinErr == nil {
+		pinErr = g.auth.Holds(pin)
+	}
+	g.messages(w, r, parsed, pin, pinErr)
 }
 
-func (g *Gateway) messages(w http.ResponseWriter, r *http.Request, parsed parsedRequest) {
+func (g *Gateway) messages(w http.ResponseWriter, r *http.Request, parsed parsedRequest, pin Identity, pinErr error) {
 	req := parsed.Request
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	x := &exchange{g: g, ctx: ctx, cancel: cancel, req: req, estimate: requestEstimate(req), ids: requestIDsFor(r.Header.Get("x-astra-cache-key"), r.Header.Get("x-astra-loop-key"))}
+	x := &exchange{g: g, ctx: ctx, cancel: cancel, req: req, estimate: requestEstimate(req), pin: pin, account: pin.Hash(), ids: requestIDsFor(r.Header.Get("x-astra-cache-key"), r.Header.Get("x-astra-loop-key"))}
 	if req.Stream {
 		x.commitC, x.stopCommit = g.clock.After(commitAfter)
 		defer x.stopCommit()
@@ -236,7 +240,7 @@ func (g *Gateway) messages(w http.ResponseWriter, r *http.Request, parsed parsed
 		x.sink = &jsonSink{w: w, id: g.newID("msg_"), model: req.Model}
 	}
 	defer x.stopTimers()
-	err := x.pinIdentity(w)
+	err := pinErr
 	key := requestKey{x.pin, x.ids.Thread, parsed.hash}
 	if err == nil {
 		if !req.Stream && g.deliverRecalled(w, key) {
@@ -479,16 +483,6 @@ func (x *exchange) watchLiveness() {
 	if x.sink.contentDelta() {
 		x.armDelta()
 	}
-}
-
-func (x *exchange) pinIdentity(w http.ResponseWriter) error {
-	pin, err := x.g.auth.Pin()
-	if err != nil {
-		return err
-	}
-	x.pin, x.account = pin, pin.Hash()
-	w.Header().Set("x-astra-account", x.account)
-	return nil
 }
 
 func (x *exchange) prepare() error {

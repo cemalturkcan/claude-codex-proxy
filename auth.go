@@ -183,6 +183,17 @@ func (s *AuthStore) Pin() (Identity, error) {
 	return st.identity, nil
 }
 
+func (s *AuthStore) Holds(pin Identity) error {
+	current, err := s.Pin()
+	if err != nil {
+		return err
+	}
+	if current != pin {
+		return errAccountChanged
+	}
+	return nil
+}
+
 func (s *AuthStore) Credentials(ctx context.Context, pin Identity) (Credentials, error) {
 	st, err := s.load(false)
 	if err != nil {

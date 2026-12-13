@@ -27,6 +27,48 @@ func loopRequest(body string, headers ...string) *http.Request {
 	return r
 }
 
+func (e *testGatewayEnv) postWhileReading(t *testing.T, body string, during func()) *httptest.ResponseRecorder {
+	t.Helper()
+	r := loopRequest(body)
+	r.Body = io.NopCloser(&switchBody{Reader: r.Body, swap: during})
+	w := httptest.NewRecorder()
+	e.gateway.ServeHTTP(w, r)
+	return w
+}
+
+func (e *testGatewayEnv) switchLoginWhileReading(t *testing.T, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	return e.postWhileReading(t, body, func() { writeAuthFile(t, e.auth.path, newTestLogin(t).document()) })
+}
+
+func TestLoginSwitchedDuringUploadSendsNoBackendRequest(t *testing.T) {
+	env := newTestEnv(t, okText)
+	env.switchLoginWhileReading(t, plainRequest)
+	if n := len(env.codex.posts()); n != 0 {
+		t.Fatalf("%d backend requests", n)
+	}
+}
+
+func TestLoginSwitchedDuringUploadIsAccountChanged(t *testing.T) {
+	env := newTestEnv(t, okText)
+	wantFailure(t, env.switchLoginWhileReading(t, plainRequest), 400, "invalid_request_error", accountChangedMessage)
+}
+
+func TestLoginSwitchedDuringUploadReadsNoModelList(t *testing.T) {
+	env := newTestEnv(t, okText)
+	env.switchLoginWhileReading(t, plainRequest)
+	if n := len(env.codex.modelReads()); n != 0 {
+		t.Fatalf("%d model list reads", n)
+	}
+}
+
+func TestAccountHeaderNamesTheLoginPinnedAtArrival(t *testing.T) {
+	env := newTestEnv(t, okText)
+	if got := env.switchLoginWhileReading(t, plainRequest).Header().Get("x-astra-account"); got != env.account() {
+		t.Fatalf("x-astra-account %q", got)
+	}
+}
+
 func TestDetachedResultSurvivesAFailedDelivery(t *testing.T) {
 	env := newTestEnv(t, okText, okText)
 	env.gateway.ServeHTTP(brokenWriter{httptest.NewRecorder()}, loopRequest(detachedBody, "x-astra-detach", "1"))

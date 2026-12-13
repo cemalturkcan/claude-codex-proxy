@@ -246,6 +246,17 @@ func (f *fakeClock) fire(t *testing.T, d time.Duration) {
 	}
 }
 
+type switchBody struct {
+	io.Reader
+	once sync.Once
+	swap func()
+}
+
+func (b *switchBody) Read(p []byte) (int, error) {
+	b.once.Do(b.swap)
+	return b.Reader.Read(p)
+}
+
 type testGatewayEnv struct {
 	gateway *Gateway
 	codex   *fakeCodex
