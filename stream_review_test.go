@@ -341,6 +341,26 @@ func completedWithOutput(output string) string {
 	return `{"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[` + output + `],"usage":` + usage1000 + `}}`
 }
 
+func TestStreamReasoningOpenAtCompletionSendsTheMissingSummary(t *testing.T) {
+	item := reasoningItem("rs_1", "thought")
+	env, body := streamOf(t, reasoningAdded, completedWithOutput(item))
+	sig := carrierSignature(env.account(), "gpt-6.3-astra", json.RawMessage(item))
+	wantEvents(t, body,
+		messageStart("msg_TEST2"),
+		thinkingStart(0), thinkingDeltaOut(0, "thought"), signatureOut(0, sig), blockStop(0),
+		messageDelta("end_turn", usage300), messageStop)
+}
+
+func TestStreamReasoningOpenAtCompletionSendsOnlyUnsentSummaryParts(t *testing.T) {
+	item := reasoningItem("rs_1", "step one", "step two")
+	env, body := streamOf(t, reasoningAdded, summaryDone("rs_1", 0, "step one"), completedWithOutput(item))
+	sig := carrierSignature(env.account(), "gpt-6.3-astra", json.RawMessage(item))
+	wantEvents(t, body,
+		messageStart("msg_TEST2"),
+		thinkingStart(0), thinkingDeltaOut(0, "step one"), thinkingDeltaOut(0, "\n\nstep two"), signatureOut(0, sig), blockStop(0),
+		messageDelta("end_turn", usage300), messageStop)
+}
+
 func TestStreamReasoningOpenAtCompletionIsSignedWithItsCompletedItem(t *testing.T) {
 	item := reasoningItem("rs_1", "thought")
 	env, body := streamOf(t, reasoningAdded, summaryDone("rs_1", 0, "thought"), completedWithOutput(item))

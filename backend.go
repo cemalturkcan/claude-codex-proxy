@@ -653,6 +653,11 @@ func (s *responseStream) closeBlock() error {
 	if it == nil {
 		return nil
 	}
+	if !it.done && it.kind == "reasoning" && s.byID[it.id] == it {
+		if item, ok := s.completedReasoning(it.id); ok {
+			return s.itemDone(backendEvent{Item: item}, "")
+		}
+	}
 	it.opened, s.open = false, nil
 	if !it.done {
 		it.done = true
@@ -660,12 +665,7 @@ func (s *responseStream) closeBlock() error {
 		case it.kind == "message" && it.streamed.Len() > 0:
 			s.appended = append(s.appended, inputItem(assistantTextItem(it.streamed.String(), phaseCommentary)))
 		case it.kind == "reasoning":
-			sig := keepaliveSignature
-			if item, ok := s.completedReasoning(it.id); ok {
-				sig = carrierSignature(s.account, s.model, item)
-				s.appended = append(s.appended, inputItem(item))
-			}
-			if err := s.sink.signature(sig); err != nil {
+			if err := s.sink.signature(keepaliveSignature); err != nil {
 				return err
 			}
 		}
