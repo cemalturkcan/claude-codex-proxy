@@ -1,7 +1,5 @@
 {
-  "model": "opus",
   "env": {
-    "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "1",
     "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "828400"
   },
   "modelPicker": {
@@ -10,8 +8,7 @@
     ]
   },
   "modelSettings": {
-    "claude-opus-5-5": { "effortLevel": "medium" },
-    "claude-fable-5-2": { "effortLevel": "medium" },
     "gpt-6.3-astra": { "effortLevel": "high" }
-  }
+  },
+  "autoCompactWindow": 750000
 }

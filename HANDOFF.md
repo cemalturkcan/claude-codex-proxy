@@ -1,42 +1,115 @@
-# Handoff: Codex models inside Claude Code
+# Handoff: GPT-6.3 Astra inside Claude Code
 
-Status 2026-12-13: research done, plan approved in principle, no code written yet. Waiting for the owner's "başla".
+GPT-6.3 Astra runs in Claude Code's `/model` picker next to Opus and Fable. Claude Code builds every request itself; a plugin hook reroutes the Astra ones over a Unix socket to a local Go gateway, which calls the ChatGPT Codex backend with the Codex CLI's ChatGPT login. Claude requests go to Anthropic as before. The design and its evidence are in `.work/plan/spec.md` (git-ignored); decisions are in `.work/ledger`.
 
-## Goal
-Add GPT-6.3 Astra (ChatGPT subscription, via Codex backend) to Claude Code's `/model` picker next to Opus and Fable, including native audio and video understanding.
+## Shape
 
-## Decided
-- Local proxy set as `ANTHROPIC_BASE_URL`. `claude-*` requests pass to api.anthropic.com byte for byte (Claude subscription login stays active; gateway must forward `Authorization` and `anthropic-beta`). `gpt-*` requests are translated Anthropic Messages ⇄ Responses and sent to `https://chatgpt.com/backend-api/codex/responses` with the ChatGPT login in `~/.codex/auth.json` (auth_mode chatgpt, no API key), with token refresh.
-- Language Go; repo `~/code/claude-codex-proxy`. Only Astra for now (Sol later, one picker row).
-- Picker: `modelPicker` row in `~/.claude/settings.json` (back up first). Top-level `autoCompactWindow: 750000` already applies to every model; the proxy must report Astra's window above 750K (Codex allows up to 872K).
-- Proxy must answer Claude Code's model-ID confirmation (v2.1.268+) for `gpt-6.3-astra`, so a subagent defined with `model: gpt-6.3-astra` (e.g. `~/.claude/agents/astra.md`) works from an Opus session. The Agent tool's per-call `model` only takes aliases.
-- Effort → `reasoning.effort`; OpenAI encrypted reasoning carried in the thinking block `signature` so it round-trips.
+```
+Claude Code engine ── Claude models ─────────────────────────────► api.anthropic.com
+   │   (route hook strips Astra reasoning blocks first)
+   └─ model gpt-6.3-astra: http.fetch hook reroutes the engine's own request
+          └─ unix socket ─► gateway (Go, systemd user unit) ─ HTTPS SSE ─► chatgpt.com/backend-api/codex/responses
+   turn.step hook: usage-limit fallback to Opus
+   advisor tool: Claude advisors via $.model.complete; Astra advisor via curl --unix-socket
+astra-media MCP (same binary, `mcp` argument) ── marker records ─► gateway expands them on Astra requests
+```
 
-## Media
-Claude Code cannot send audio/video blocks. A bundled MCP tool (`listen(path)`, `watch(path)`) returns a marker; the proxy expands it for GPT requests.
-- Audio: inline `input_audio` data URL (wav/mp3/m4a/webm/ogg, 50 MB, 20 min, as Codex does), larger via file upload + `file_id`.
-- Video, in order: (1) `video_read` with `execution: "server"` on a file uploaded through the subscription file API; (2) `execution: "client"`, proxy answers `video_metadata_call` / `video_read_call` with ffmpeg frames + wav; (3) fallback: frames as `input_image` + audio as `input_audio`.
-- Subscription file upload (from codex-rs/codex-api/src/files.rs): `POST {backend}/files` {file_name, file_size, use_case:"codex"} → `file_id` + `upload_url`; `PUT` blob (Azure); `POST /backend-api/files/{file_id}/uploaded`. Limit 512 MB.
+Nothing spawns `codex`. The gateway keeps an auth cache, a model metadata cache, the quota state, a media expansion cache and two short-lived per-request memories (detached non-stream results, post-commit failures). Conversation threads are stateless: a `thread: continue` request gets the real API's `thread_not_found` 404 and the engine replays the full conversation.
 
-## Phases (test first each)
-1. Probe the real backend: text, `input_audio`, video server mode, video client mode. Pick the video path.
-2. Proxy skeleton: passthrough, routing, `count_tokens`, model list/validation.
-3. Translation: text, images, tools, tool results, thinking, streaming, errors/429.
-4. Media: MCP tool, audio, chosen video path.
-5. Wire-up: settings backup, `modelPicker`, `ANTHROPIC_BASE_URL`, systemd user service, optional astra subagent.
-6. Verify in a real Claude Code session: Opus → Astra → Opus, a tool-using coding task, an mp3 and an mp4 question, a long session past compaction; fresh review.
+## Files
 
-## Reuse
-- Codex account/stream/errors/refresh (Go, tested): `~/code/dating-platform-wt/ai-next/apps/ai-responder/internal/providers/compat/codex*.go`, `codex_account.go` (branch feat/ai-compat-provider).
-- Smaller Go client with headers (originator codex_cli_rs, chatgpt-account-id): `~/code/trade/app/llm/codex/client.go`.
-- Reverse direction proxy (Responses ⇄ Messages, TS/Bun): `~/code/codex-anthropic-proxy`.
-- Codex source: github.com/openai/codex (Apache-2.0), `codex-rs/protocol/src/models.rs` (ContentItem, InputAudio), `codex-rs/user-input/src/local_media.rs`, `codex-rs/core/src/session/file_audio.rs`.
+Go, package main, one binary `claude-codex-proxy`:
 
-## Sources
-- Claude Code: code.claude.com/docs/en/model-config (custom model option, window), settings-reference#modelpicker, llm-gateway, llm-gateway-protocol, sub-agents#choose-a-model.
-- OpenAI: developers.openai.com/api/docs/models/gpt-6.3-astra, guides/audio-understanding, guides/tools-video-understanding; learn.chatgpt.com/docs/models.
-- Codex desktop 26.1209 RE notes: `~/Documents/bi-baska-notes/codex-desktop-re-26.1209/notes/video-findings.md` (no video path in desktop or bundled codex 0.177.4; backend takes inline `audio_url`).
+| File | Holds |
+|---|---|
+| main.go | arguments (`mcp`, `--version`, none = serve), socket listener |
+| contract.go | wire types, API errors |
+| auth.go | `$CODEX_HOME/auth.json` read, expiry, refresh, persist (shared with the Codex CLI) |
+| backend.go | headers, model metadata, POST /responses, SSE reader |
+| backend_errors.go | backend error classification |
+| translate.go | Anthropic Messages request → Responses input |
+| gateway.go | HTTP handler, SSE writer, usage, quota state, keepalives |
+| estimate.go | input token estimate (`count_tokens`, overflow messages) |
+| media.go, media_mcp.go | astra-media MCP server, marker records, ffmpeg expansion |
 
-## Open
-- Whether the subscription backend accepts `video_read` (server or client) and an uploaded `file_id`: unknown until phase 1.
-- Using ChatGPT subscription OAuth outside Codex may conflict with OpenAI terms; owner informed.
+Plugin `plugin/` (Claude Code plugin `astra-bridge`, hooks only):
+
+| File | Holds |
+|---|---|
+| hooks/route.js | http.fetch reroute of Astra requests, scrub of Astra reasoning from Claude requests, side requests while limited; the `version` constant |
+| hooks/fallback.js | usage-limit fallback to Opus and the return to Astra |
+| hooks/index.js | registration, advisor tool, `/advisors` command |
+| hooks/advice.js, advisors.js, provider.js, request.js, tools.js | independent advisors |
+
+`plugin/README.md` is the user-facing description. `install/` holds the unit file, the install and restore tooling, the documented settings fragment and the `astra` subagent.
+
+## Socket and version
+
+The gateway listens on `$XDG_RUNTIME_DIR/claude-codex-proxy/gateway.sock` (mode 0600, directory 0700); `ASTRA_GATEWAY_SOCKET` overrides the path for the gateway and the plugin alike. At start, a socket that answers a connect means another gateway runs and the start fails; a stale socket owned by the user is removed; any other file type or owner fails the start.
+
+The binary prints its commit with `claude-codex-proxy --version` and sends it as `x-astra-version` on every response. The plugin carries the same commit in `const version` in hooks/route.js and logs a mismatch once. Both read `dev` in the repo; the install stamps the commit.
+
+## Build and test
+
+```
+go vet ./...
+go test -race ./...
+node --test test/
+go build -ldflags "-X main.version=$(git rev-parse HEAD)" -o claude-codex-proxy .
+install/test-install.sh
+```
+
+`install/test-install.sh` runs the install against a scratch HOME with stub `systemctl` and `claude`, starts the real gateway on a scratch socket, then checks the restore script and the rollback on a failed verification. It never touches the real HOME. Media needs `ffmpeg` and `ffprobe` on PATH.
+
+## Live-check seams
+
+| Variable | Effect |
+|---|---|
+| `ASTRA_GATEWAY_SOCKET` | socket path for a scratch gateway; the plugin follows it too |
+| `ASTRA_LIVECHECK=1` | enables the two URL overrides below; without it they are ignored |
+| `ASTRA_BACKEND_URL` | backend base URL instead of chatgpt.com (a fake backend, for example one that returns `usage_limit_reached`) |
+| `ASTRA_TOKEN_URL` | token refresh endpoint instead of auth.openai.com |
+| `CODEX_HOME` | directory holding `auth.json` (default `~/.codex`) |
+
+Real-session checks run in `~/code/claude-astra-checks` with `claude --plugin-dir <worktree>/plugin` and a scratch gateway on its own socket.
+
+## Install
+
+Run from a clean checkout of the commit to install:
+
+```
+install/install.sh --dry-run
+install/install.sh
+```
+
+The script refuses a checkout with uncommitted or untracked changes and prints the commit. It builds the binary with the commit stamped, then backs up every file it touches to `~/.local/state/claude-codex-proxy/backups/<YYYYmmdd-HHMMSS>-direct/` and writes `restore.sh` there. Then it:
+
+- installs the binary to `~/.local/lib/claude-codex-proxy/claude-codex-proxy`, outside the checkout, so a later build or branch switch does not change the running gateway;
+- installs `install/claude-codex-proxy.service` to `~/.config/systemd/user/`, reloads and restarts it (the unit's `RuntimeDirectory` gives the socket directory);
+- moves the old `~/.claude/skills/astra-bridge` into the backup and copies `plugin/` there with the commit stamped;
+- replaces the user-scope `astra-media` MCP entry with `claude mcp remove` / `claude mcp add`, pointing at the installed binary;
+- installs `install/astra.md` to `~/.claude/agents/astra.md`;
+- edits `~/.claude/settings.json`: the Astra `modelPicker` row (other rows kept), `modelSettings["gpt-6.3-astra"].effortLevel` `high` if absent, `env.CLAUDE_CODE_MAX_CONTEXT_TOKENS` `828400`, `autoCompactWindow` `750000` if absent, and removes `env.ANTHROPIC_BASE_URL` (old value kept in the backup). `model`, `effortLevel`, other model settings, permissions and `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE` are left alone. `install/settings.json` shows the fragment.
+
+It then checks that the unit is active, the socket is 0600 in a 0700 directory, `count_tokens` answers 200 with `x-astra-version` equal to the commit, the installed plugin carries the commit, and `claude mcp list` shows `astra-media` connected. Any failed check runs `restore.sh` and exits non-zero.
+
+828400 is the gateway's context limit (the overflow message uses the same constant); 750000 leaves room for auto-compaction below it. `promptSuggestionEnabled` should stay false: a suggestion on an Astra session is a full Astra request per turn.
+
+After an install, restart open Claude Code sessions: they keep the plugin they loaded at start.
+
+## Rollback
+
+```
+bash ~/.local/state/claude-codex-proxy/backups/<timestamp>-direct/restore.sh
+```
+
+It moves the installed files into `undone/` inside the backup, copies the saved ones back, restores the old `astra-media` entry with `claude mcp`, reloads systemd and restarts the unit. The copy of `~/.claude.json` in the backup is for manual recovery only; the restore does not write it back, so changes other sessions made since the install stay.
+
+## Known boundaries
+
+- If the plugin is not loaded (load error, organization guard), the picker still lists Astra, and an Astra request goes to Anthropic with its history, reasoning carriers included, and fails there as an unknown model. The plugin cannot prevent this.
+- Code Mode is decided at session start. Start on a Claude model that supports it (Opus 5.5) and switch to Astra; a session started on Astra gets ordinary tools.
+- On a usage limit the session continues on Opus and returns to Astra on the first user message after the reset. To go back earlier: close the affected sessions, delete the plugin store key `limitedUntil/<account hash>` (the hash is in `astraAccount`), restart the gateway with `systemctl --user restart claude-codex-proxy`, then reopen Claude Code. This clears only the local record.
+- A Codex re-login to another account while limited keeps the old limit until its reset, because the account hash is learned from gateway responses.
+- Once any plugin hooks `http.fetch`, every plugin's `$.http.stream` response arrives in one piece.
+- Using the ChatGPT subscription login outside Codex may conflict with OpenAI's terms; the owner is aware.

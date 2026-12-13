@@ -1,10 +1,12 @@
 [Unit]
-Description=Local Claude Code gateway to Codex
+Description=Claude Code gateway to the ChatGPT Codex backend
 
 [Service]
-ExecStart=%h/code/claude-codex-proxy/claude-codex-proxy
-Restart=on-failure
+ExecStart=%h/.local/lib/claude-codex-proxy/claude-codex-proxy
+RuntimeDirectory=claude-codex-proxy
+RuntimeDirectoryMode=0700
 UMask=0077
+Restart=on-failure
 
 [Install]
 WantedBy=default.target
