@@ -2,6 +2,9 @@ package main
 
 import (
 	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -251,5 +254,56 @@ func TestBodyHashReportsExplicitStreamFalse(t *testing.T) {
 func TestBodyHashTreatsAbsentStreamAsNotFalse(t *testing.T) {
 	if p, _ := parseRequest([]byte(`{"a":1}`)); p.streamFalse {
 		t.Fatal("absent stream read as false")
+	}
+}
+
+func engineBody(t *testing.T, name string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("testdata", "engine", name+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func bodyHash(t *testing.T, body string) [32]byte {
+	t.Helper()
+	parsed, ok := parseRequest([]byte(body))
+	if !ok {
+		t.Fatal("body not parsed")
+	}
+	return parsed.hash
+}
+
+func TestBodyHashLeavesOutTheBillingHeaderBlock(t *testing.T) {
+	if bodyHash(t, engineBody(t, "billing-stream")) != bodyHash(t, engineBody(t, "billing-duplicate")) {
+		t.Fatal("stream request and its duplicate hash differently")
+	}
+}
+
+func TestBodyHashKeepsOtherSystemBlocks(t *testing.T) {
+	a := `{"system":[{"type":"text","text":"x-anthropic-billing-header: cch=1;"},{"type":"text","text":"one"}],"messages":[]}`
+	b := `{"system":[{"type":"text","text":"x-anthropic-billing-header: cch=1;"},{"type":"text","text":"two"}],"messages":[]}`
+	if bodyHash(t, a) == bodyHash(t, b) {
+		t.Fatal("different system prompts hash alike")
+	}
+}
+
+func asCreate(body string) string {
+	return regexp.MustCompile(`"thread":\{[^}]*\}`).ReplaceAllString(body, `"thread":{"type":"create"}`)
+}
+
+func TestDuplicateWithAnotherBillingHeaderGetsTheRememberedVerdict(t *testing.T) {
+	env := newTestEnv(t, committedOverflow, okText)
+	env.postLoop(t, asCreate(engineBody(t, "billing-stream")))
+	if got := env.postLoop(t, asCreate(engineBody(t, "billing-duplicate"))); got.code != 400 {
+		t.Fatalf("duplicate got %d", got.code)
+	}
+}
+
+func TestStreamNullDoesNotAllowDetaching(t *testing.T) {
+	parsed, ok := parseRequest([]byte(`{"model":"m","messages":[],"stream":null}`))
+	if !ok || parsed.streamFalse {
+		t.Fatalf("parsed=%v streamFalse=%v", ok, parsed.streamFalse)
 	}
 }

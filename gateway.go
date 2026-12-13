@@ -14,6 +14,7 @@ import (
 	"log"
 	"math/big"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -1109,7 +1110,6 @@ func parseRequest(body []byte) (parsedRequest, bool) {
 		"tool_choice": &p.ToolChoice, "output_config": &p.OutputConfig, "stream": &p.Stream, "thread": &p.Thread,
 	}
 	h := sha256.New()
-	streamed := false
 	for _, m := range members {
 		compact, ok := compactJSON(m.Value)
 		if !ok {
@@ -1118,9 +1118,12 @@ func parseRequest(body []byte) (parsedRequest, bool) {
 		if target, known := fields[m.Key]; known && json.Unmarshal(m.Value, target) != nil {
 			return p, false
 		}
-		if m.Key == "stream" {
-			streamed = true
+		switch m.Key {
+		case "stream":
+			p.streamFalse = string(compact) == "false"
 			continue
+		case "system":
+			compact = withoutBillingBlock(compact)
 		}
 		h.Write(encodeJSON(m.Key))
 		h.Write([]byte{':'})
@@ -1128,6 +1131,19 @@ func parseRequest(body []byte) (parsedRequest, bool) {
 		h.Write([]byte{','})
 	}
 	copy(p.hash[:], h.Sum(nil))
-	p.streamFalse = streamed && !p.Stream
 	return p, true
+}
+
+func withoutBillingBlock(system json.RawMessage) json.RawMessage {
+	var items []json.RawMessage
+	if json.Unmarshal(system, &items) != nil {
+		return system
+	}
+	for i, item := range items {
+		fields, _ := exactObject(item)
+		if text, _ := fields.text("text"); strings.HasPrefix(strings.TrimSpace(text), "x-anthropic-billing-header") {
+			return encodeJSON(slices.Delete(items, i, i+1))
+		}
+	}
+	return system
 }
