@@ -141,3 +141,11 @@ test("closes a large request on cancellation", async () => {
   assert.equal(closed, true)
   assert.equal(readPastAbort, false)
 })
+
+test("does not attribute an Opus answer to Fable", async () => {
+  await assert.rejects(ask(claude({...answer, model:"claude-opus-5-5"}), "fable", prompt, signal), failure)
+})
+
+test("accepts the requested version of Fable", async () => {
+  assert.equal(await ask(claude({...answer,model:"claude-fable-5-2"}),"fable",prompt,signal),answer.text)
+})

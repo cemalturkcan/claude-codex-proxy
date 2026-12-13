@@ -1,7 +1,7 @@
 const defaults = { opus: ["astra", "fable"], fable: ["astra", "opus"], astra: ["opus", "fable"] }
 const models = Object.keys(defaults)
 
-function alias(model) {
+export function alias(model) {
   const id = model.toLowerCase().replace(/\[1m\]$/, "")
   if (models.includes(id)) return id
   if (id === "gpt-6.3-astra") return "astra"

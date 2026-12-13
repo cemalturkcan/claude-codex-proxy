@@ -58,8 +58,13 @@ export async function consult($, { model, agentId, question }, advisors, ask, si
   if (!advisors.length) return "Advisors are disabled."
   const { system, messages } = await buildRequest($, { model, agentId })
   const request = { system: `${system}\n\n${instructions}`, messages: advisorMessages(messages, question) }
+  const exceedsClaudeLimit = advisors.some(name => name !== "astra") &&
+    new TextEncoder().encode(JSON.stringify(request.messages)).byteLength > 3.5 * 1024 * 1024
   const answers = await Promise.all(advisors.map(async alias => {
     const heading = `## ${alias[0].toUpperCase()}${alias.slice(1)}`
+    if (alias !== "astra" && exceedsClaudeLimit) {
+      return `${heading}\nConversation exceeds the 3.5 MiB Claude advisor limit. Compact the conversation and try again.`
+    }
     try {
       const answer = await ask(alias, request, signal)
       return `${heading}\n${answer}`

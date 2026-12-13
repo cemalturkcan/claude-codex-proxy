@@ -1,7 +1,7 @@
 {
   "name": "astra-bridge",
-  "version": "1.0.0",
-  "description": "Route GPT-6.3 Astra turns through the local Codex gateway.",
+  "version": "1.1.0",
+  "description": "Use GPT-6.3 Astra in Claude Code and consult Opus, Fable and Astra for independent advice.",
   "author": {
     "name": "cemalturkcan"
   }

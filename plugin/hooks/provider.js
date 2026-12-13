@@ -1,3 +1,4 @@
+import { alias as modelAlias } from "./advisors.js"
 import { astra, openStream, events, transportFailure } from "./stream.js"
 
 async function askAstra($, { system, messages }, signal) {
@@ -37,7 +38,7 @@ async function askAstra($, { system, messages }, signal) {
 
 async function askClaude($, model, { system, messages }, signal) {
   const result = await $.model.complete({ model, system, prompt: messages, effort: "high" }, { signal })
-  if (!result.isAnswered) return
+  if (!result.isAnswered || (result.model && modelAlias(result.model) !== model)) return
   if (result.content?.some(({ type }) => !["text", "thinking", "redacted_thinking"].includes(type))) return
   return result.text
 }

@@ -6,6 +6,9 @@ function serverResult(content) {
   for (const key of ["type", "error_code", "url", "stdout", "stderr", "tool_references"]) {
     if (key in content) result[key] = content[key]
   }
+  if (content.type === "web_fetch_result" && content.content?.type === "document") {
+    result.content = publicBlock(content.content)
+  }
   return result
 }
 

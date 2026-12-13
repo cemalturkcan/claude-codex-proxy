@@ -130,3 +130,24 @@ test("an empty tool response has a label without an invalid empty text block", a
     user(result("a", "")))
   assert.deepEqual(messages.at(-1), user(text("Tool result [a]"), text(event.question)))
 })
+
+test("retains fetched document text without encrypted metadata", async () => {
+  const content = {type:"web_fetch_result",url:"https://example.org",content:{
+    type:"document",source:{type:"text",data:"Found text"},encrypted_content:"private"
+  }}
+  const request = await prompt(user(text("Review")),assistant({
+    type:"web_fetch_tool_result",tool_use_id:"fetch",content
+  }))
+  const history = JSON.stringify(request.messages)
+  assert.match(history,/Found text/)
+  assert.doesNotMatch(history,/private/)
+})
+
+test("reports a Claude context size error while retaining Astra's answer", async () => {
+  const {ask} = await import("../plugin/hooks/provider.js")
+  const $ = session([user(text("ş".repeat(1850000)))])
+  $.model = {complete:async()=>{throw new Error("internal details")}}
+  const result=await consult($,event,["astra","fable"],(alias,body,signal)=>
+    alias==="astra" ? "Reviewed." : ask($,alias,body,signal),new AbortController().signal)
+  assert.match(result,/Astra\nReviewed\.[\s\S]+Fable\n.*3\.5 MiB/)
+})
