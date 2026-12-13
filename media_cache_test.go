@@ -12,13 +12,15 @@ import (
 
 type mediaRunCounter struct {
 	ffmpeg, all atomic.Int32
+	started     chan struct{}
 }
 
 func countMediaRuns(t *testing.T, gate chan struct{}) *mediaRunCounter {
 	t.Helper()
-	counter := &mediaRunCounter{}
+	counter := &mediaRunCounter{started: make(chan struct{}, 64)}
 	original := mediaExec
 	mediaExec = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		defer func() { counter.started <- struct{}{} }()
 		counter.all.Add(1)
 		if name == "ffmpeg" {
 			counter.ffmpeg.Add(1)
@@ -123,7 +125,7 @@ func TestAbandonedExpansionIsCancelledAndRemoved(t *testing.T) {
 	_, cache, _ := mediaEnv(t)
 	marker := mark(t, "listen", toneFixture(t, 1))
 	gate := make(chan struct{})
-	countMediaRuns(t, gate)
+	counter := countMediaRuns(t, gate)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error)
 	go func() {
@@ -134,6 +136,7 @@ func TestAbandonedExpansionIsCancelledAndRemoved(t *testing.T) {
 	cancel()
 	<-done
 	close(gate)
+	<-counter.started
 	waitFor(t, func() bool { return len(cacheEntries(t, cache)) == 0 })
 }
 
