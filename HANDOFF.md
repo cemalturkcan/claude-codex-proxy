@@ -41,7 +41,7 @@ Plugin `plugin/` (Claude Code plugin `astra-bridge`, hooks only):
 | hooks/index.js | registration, advisor tool, `/advisors` command |
 | hooks/advice.js, advisors.js, provider.js, request.js, tools.js | independent advisors |
 
-`plugin/README.md` is the user-facing description. `install/` holds the unit file, the install and restore tooling, the documented settings fragment and the `astra` subagent.
+`plugin/README.md` is the user-facing description. `install/` holds the unit file, the install and restore tooling, and the documented settings fragment. The owner manages the agents.
 
 ## Socket and version
 
