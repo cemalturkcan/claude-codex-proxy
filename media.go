@@ -270,7 +270,7 @@ type mediaAttachment struct {
 
 var mediaMarker = regexp.MustCompile(mediaPrefix + `[[:alnum:]_-]+`)
 var replMediaCall = regexp.MustCompile(`(?s)//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\x60(?:\\.|[^\x60\\])*\x60|` +
-	`\bglobalThis\s*\[\s*["'](mcp__astra-media__(?:listen|watch))["']\s*\]\s*\(`)
+	`\bglobalThis\s*\[\s*["'](mcp__astra-media__(?:listen|watch))["']\s*\]`)
 var replLog = regexp.MustCompile(`(?s)<log>(.*?)</log>`)
 
 func redactMedia(text string) string {
@@ -303,8 +303,7 @@ func mediaAttachments(call block, text string) []mediaAttachment {
 	}
 	var items []mediaAttachment
 	for _, log := range replLog.FindAllStringSubmatch(text, -1) {
-		body := strings.TrimSpace(log[1])
-		for _, marker := range loggedMarkers(body) {
+		for _, marker := range mediaMarker.FindAllString(log[1], -1) {
 			ref, err := loadMediaRef(marker)
 			if err != nil {
 				items = append(items, mediaAttachment{marker: marker, err: err})
@@ -317,21 +316,4 @@ func mediaAttachments(call block, text string) []mediaAttachment {
 		}
 	}
 	return items
-}
-
-func loggedMarkers(body string) []string {
-	var markers []string
-	if strings.HasPrefix(body, "[") {
-		if json.Unmarshal([]byte(body), &markers) != nil {
-			return nil
-		}
-	} else {
-		markers = strings.Fields(body)
-	}
-	for _, marker := range markers {
-		if !strings.HasPrefix(marker, mediaPrefix) {
-			return nil
-		}
-	}
-	return markers
 }

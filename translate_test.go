@@ -275,3 +275,20 @@ func TestMultipleREPLAttachments(t *testing.T) {
 		}
 	}
 }
+
+func TestREPLAssignedMediaToolWithCaption(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	marker, err := markMedia(t.Context(), "listen", mediaFixture(t, "sample.mp3", "-f", "lavfi", "-i", "sine=duration=0.5"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := `const listen = globalThis["mcp__astra-media__listen"]; self.log("Voice sample", await listen({path:"sample.mp3"}))`
+	req := replRequest(t, script, "<log>Voice sample "+marker+"</log>")
+	turn, err := translate(t.Context(), req, expandMedia)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(turn.Input) != 1 || turn.Input[0]["type"] != "audio" {
+		t.Fatal("missing audio in captioned output")
+	}
+}
