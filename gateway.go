@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -65,10 +66,13 @@ type Gateway struct {
 	idle    time.Duration
 	newID   func(string) string
 	logger  *log.Logger
+
+	mu     sync.Mutex
+	limits map[Identity]time.Time
 }
 
 func NewGateway(ctx context.Context, auth *AuthStore, backend *Backend, expand mediaExpander) *Gateway {
-	return &Gateway{ctx: ctx, auth: auth, backend: backend, expand: expand, clock: realClock{}, idle: defaultIdle, newID: randomID, logger: log.Default()}
+	return &Gateway{ctx: ctx, auth: auth, backend: backend, expand: expand, clock: realClock{}, idle: defaultIdle, newID: randomID, logger: log.Default(), limits: map[Identity]time.Time{}}
 }
 
 func writeJSON(w http.ResponseWriter, status int, body []byte) {
@@ -158,7 +162,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (g *Gateway) messages(w http.ResponseWriter, r *http.Request, req Request, estimate int) {
 	ctx := r.Context()
-	x := &exchange{g: g, ctx: ctx, req: req, estimate: estimate}
+	x := &exchange{g: g, ctx: ctx, req: req, estimate: estimate, ids: requestIDsFor(r.Header.Get("x-astra-cache-key"), r.Header.Get("x-astra-loop-key"))}
 	if req.Stream {
 		x.commitC, x.stopCommit = g.clock.After(commitAfter)
 		defer x.stopCommit()
@@ -167,7 +171,14 @@ func (g *Gateway) messages(w http.ResponseWriter, r *http.Request, req Request, 
 		x.sink = &jsonSink{w: w, id: g.newID("msg_"), model: req.Model}
 	}
 	defer func() { x.stopPing() }()
-	err := x.prepare(w, r)
+	err := x.pinIdentity(w)
+	if err == nil {
+		if until, limited := g.limitedUntil(x.pin); limited {
+			writeReply(w, usageLimited(until))
+			return
+		}
+		err = x.prepare()
+	}
 	if err == nil {
 		err = x.run()
 	}
@@ -179,9 +190,29 @@ func (g *Gateway) messages(w http.ResponseWriter, r *http.Request, req Request, 
 		g.logger.Printf("astra: client left before the response finished")
 		return
 	}
-	reply := classify(err, failureContext{estimate: estimate, model: req.Model, now: g.clock.Now()})
+	x.sink.fail(g.verdict(x, err))
+}
+
+func (g *Gateway) verdict(x *exchange, err error) failureReply {
+	reply := classify(err, failureContext{estimate: x.estimate, model: x.req.Model, now: g.clock.Now()})
+	if !reply.limit.IsZero() {
+		g.mu.Lock()
+		g.limits[x.pin] = reply.limit
+		g.mu.Unlock()
+	}
 	g.logger.Printf("astra: %d %s", reply.Status, reply.Kind)
-	x.sink.fail(reply)
+	return reply
+}
+
+func (g *Gateway) limitedUntil(pin Identity) (time.Time, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	until, limited := g.limits[pin]
+	if limited && !g.clock.Now().Before(until) {
+		delete(g.limits, pin)
+		return time.Time{}, false
+	}
+	return until, limited
 }
 
 type exchange struct {
@@ -212,14 +243,19 @@ func (x *exchange) armPing() {
 	x.pingC, x.pingStop = x.g.clock.After(pingEvery)
 }
 
-func (x *exchange) prepare(w http.ResponseWriter, r *http.Request) error {
+func (x *exchange) pinIdentity(w http.ResponseWriter) error {
 	pin, err := x.g.auth.Pin()
 	if err != nil {
 		return err
 	}
 	x.pin, x.account = pin, pin.Hash()
 	w.Header().Set("x-astra-account", x.account)
-	if x.shape, err = x.g.backend.Shape(x.ctx, pin, x.req.Model); err != nil {
+	return nil
+}
+
+func (x *exchange) prepare() error {
+	var err error
+	if x.shape, err = x.g.backend.Shape(x.ctx, x.pin, x.req.Model); err != nil {
 		return err
 	}
 	if x.tr, err = translate(x.ctx, x.req, x.account, x.shape.Lite, x.g.expand); err != nil {
@@ -228,7 +264,6 @@ func (x *exchange) prepare(w http.ResponseWriter, r *http.Request) error {
 	if x.tr.Dropped > 0 {
 		x.g.logger.Printf("astra: dropped %d thinking blocks", x.tr.Dropped)
 	}
-	x.ids = requestIDsFor(r.Header.Get("x-astra-cache-key"), r.Header.Get("x-astra-loop-key"))
 	return nil
 }
 
