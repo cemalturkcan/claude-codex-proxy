@@ -395,7 +395,7 @@ func (c *reservationWait) Done() <-chan struct{} {
 	return c.Context.Done()
 }
 
-func (e *testGatewayEnv) competingDelivery(t *testing.T, flushErr error, body string, headers ...string) *httptest.ResponseRecorder {
+func (e *testGatewayEnv) waitingDelivery(t *testing.T, body string, headers ...string) *pending {
 	t.Helper()
 	parsed, ok := parseRequest([]byte(body))
 	if !ok {
@@ -405,18 +405,6 @@ func (e *testGatewayEnv) competingDelivery(t *testing.T, flushErr error, body st
 	ids := requestIDsFor(r.Header.Get("x-astra-cache-key"), r.Header.Get("x-astra-loop-key"))
 	pin := Identity{e.login.AccountID, e.login.UserID, e.login.LoginOwner}
 	key := requestKey{pin, ids.Thread, parsed.hash}
-	first := newGatedFlush(flushErr)
-	done := make(chan struct{})
-	go func() {
-		e.gateway.ServeHTTP(first, r)
-		close(done)
-	}()
-	select {
-	case <-first.started:
-	case <-time.After(3 * time.Second):
-		close(first.release)
-		t.Fatal("delivery did not reach its flush")
-	}
 	ctx := &reservationWait{Context: context.Background(), entered: make(chan struct{})}
 	second := &pending{w: httptest.NewRecorder(), done: make(chan struct{})}
 	go func() {
@@ -435,6 +423,24 @@ func (e *testGatewayEnv) competingDelivery(t *testing.T, flushErr error, body st
 	case <-time.After(3 * time.Second):
 		t.Error("second delivery did not wait for the reservation")
 	}
+	return second
+}
+
+func (e *testGatewayEnv) competingDelivery(t *testing.T, flushErr error, body string, headers ...string) *httptest.ResponseRecorder {
+	t.Helper()
+	first := newGatedFlush(flushErr)
+	done := make(chan struct{})
+	go func() {
+		e.gateway.ServeHTTP(first, loopRequest(body, headers...))
+		close(done)
+	}()
+	select {
+	case <-first.started:
+	case <-time.After(3 * time.Second):
+		close(first.release)
+		t.Fatal("delivery did not reach its flush")
+	}
+	second := e.waitingDelivery(t, body, headers...)
 	close(first.release)
 	<-done
 	return second.finish(t)

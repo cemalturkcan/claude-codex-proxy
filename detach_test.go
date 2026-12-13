@@ -137,8 +137,7 @@ func TestDetachedResendAttachesToTheRunningCall(t *testing.T) {
 	env := newTestEnv(t, gate.then(okText))
 	first := env.detach(detachedBody)
 	gate.wait(t, gate.arrived, "backend request")
-	second := env.detach(detachedBody)
-	time.Sleep(100 * time.Millisecond)
+	second := env.waitingDelivery(t, detachedBody, "x-astra-detach", "1")
 	gate.open()
 	a, b := first.finish(t), second.finish(t)
 	if a.Code != 200 || b.Code != 200 || a.Body.String() != b.Body.String() || len(env.codex.posts()) != 1 {

@@ -647,21 +647,15 @@ func TestParallelRequestsOnTwoCacheKeys(t *testing.T) {
 }
 
 func TestShutdownCancelsBackendRequest(t *testing.T) {
-	backendDone := make(chan struct{})
-	ctx, cancel := context.WithCancel(context.Background())
+	gate := newBackendGate(t)
 	env := newTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(200)
 		w.(http.Flusher).Flush()
-		<-r.Context().Done()
-		close(backendDone)
+		gate.then(okText)(w, r)
 	})
-	r := httptest.NewRequest(http.MethodPost, "http://astra.local/v1/messages", strings.NewReader(plainRequest)).WithContext(ctx)
-	go env.gateway.ServeHTTP(httptest.NewRecorder(), r)
-	time.Sleep(100 * time.Millisecond)
-	cancel()
-	select {
-	case <-backendDone:
-	case <-time.After(time.Second):
-		t.Fatal("not cancelled")
-	}
+	request := env.start(plainRequest)
+	gate.wait(t, gate.arrived, "backend response headers")
+	request.cancel()
+	gate.wait(t, gate.cancelled, "backend cancellation")
+	request.finish(t)
 }
