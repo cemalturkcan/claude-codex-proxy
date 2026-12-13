@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 )
@@ -248,4 +249,34 @@ func videoFrames(ctx context.Context, f *os.File, duration float64) ([]Object, e
 		return nil, errors.New("could not decode video frames")
 	}
 	return items, nil
+}
+
+type mediaAttachment struct{ name, marker string }
+
+var replMedia = regexp.MustCompile(`<log>\s*(astra-media:[0-9a-f]{32})\s*</log>`)
+
+func mediaAttachments(call block, text string) []mediaAttachment {
+	switch call.Name {
+	case "mcp__astra-media__listen", "mcp__astra-media__watch":
+		return []mediaAttachment{{call.Name, text}}
+	case "REPL":
+		var script struct{ Code string }
+		if !strings.HasPrefix(text, "<repl-output>") || json.Unmarshal(call.Input, &script) != nil {
+			return nil
+		}
+		var items []mediaAttachment
+		for _, match := range replMedia.FindAllStringSubmatch(text, -1) {
+			for _, tool := range []string{"mcp__astra-media__listen", "mcp__astra-media__watch"} {
+				if !strings.Contains(script.Code, tool) {
+					continue
+				}
+				if ref, _ := reference(tool, match[1]); ref != nil {
+					items = append(items, mediaAttachment{tool, match[1]})
+					break
+				}
+			}
+		}
+		return items
+	}
+	return nil
 }

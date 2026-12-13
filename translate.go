@@ -22,8 +22,7 @@ type block struct {
 	Content  json.RawMessage `json:"content"`
 	IsError  bool            `json:"is_error"`
 	Source   struct {
-		Type string `json:"type"`
-
+		Type      string `json:"type"`
 		MediaType string `json:"media_type"`
 		Data      string `json:"data"`
 	} `json:"source"`
@@ -103,7 +102,7 @@ func translate(ctx context.Context, req Request, expand mediaExpander) (Turn, er
 	if format, ok := req.OutputConfig["format"].(Object); ok && format["type"] == "json_schema" {
 		turn.OutputSchema, _ = format["schema"].(Object)
 	}
-	calls := map[string]string{}
+	calls := map[string]block{}
 	for i, msg := range req.Messages {
 		items, err := blocks(msg.Content)
 		if err != nil {
@@ -151,14 +150,14 @@ func translate(ctx context.Context, req Request, expand mediaExpander) (Turn, er
 					parts = append(parts, Object{"type": "input_image", "image_url": uri})
 				}
 			case "tool_use", "server_tool_use":
-				if role != "assistant" || b.ID == "" || b.Name == "" || calls[b.ID] != "" {
+				if role != "assistant" || b.ID == "" || b.Name == "" || calls[b.ID].Name != "" {
 					return turn, errors.New("invalid tool call")
 				}
 				flush()
-				calls[b.ID] = b.Name
+				calls[b.ID] = b
 				turn.History = append(turn.History, Object{"type": "function_call", "call_id": b.ID, "name": clientToolName(b.Name), "arguments": string(b.Input)})
 			case "web_search_tool_result", "tool_search_tool_result", "web_fetch_tool_result", "code_execution_tool_result", "bash_code_execution_tool_result", "text_editor_code_execution_tool_result":
-				if role != "assistant" || calls[b.ToolID] == "" {
+				if role != "assistant" || calls[b.ToolID].Name == "" {
 					return turn, errors.New("unmatched server tool result")
 				}
 				flush()
@@ -166,12 +165,12 @@ func translate(ctx context.Context, req Request, expand mediaExpander) (Turn, er
 				turn.History = append(turn.History, Object{"type": "function_call_output", "call_id": b.ToolID, "output": serverOutput(b.Content)})
 			case "tool_result":
 				flush()
-				name := calls[b.ToolID]
-				if name == "" || role != "user" {
+				call := calls[b.ToolID]
+				if call.Name == "" || role != "user" {
 					return turn, errors.New("unmatched tool result")
 				}
 				delete(calls, b.ToolID)
-				output, media, err := toolResult(ctx, b, name, current, expand)
+				output, media, err := toolResult(ctx, b, call, current, expand)
 				if err != nil {
 					return turn, err
 				}
@@ -208,6 +207,32 @@ func translate(ctx context.Context, req Request, expand mediaExpander) (Turn, er
 		}
 		instructions = append(instructions, "You must call one of the provided functions.")
 	}
+	if req.MaxTokens > 0 {
+		instructions = append(instructions, fmt.Sprintf("Limit the response to %d output tokens.", req.MaxTokens))
+	}
+	if _, codeMode := toolIndex["REPL"]; !codeMode {
+		instructions = append(instructions, "Claude MCP tool names starting with mcp__ are exposed here as client_mcp__. Use that prefix when calling them.")
+	}
+	for _, tool := range []string{"mcp__astra-media__listen", "mcp__astra-media__watch"} {
+		if i, ok := toolIndex[tool]; ok {
+			entry := turn.Tools[i]
+			entry["deferLoading"] = false
+			action := "audio recordings"
+			if tool == "mcp__astra-media__watch" {
+				action = "videos"
+			}
+			instructions = append(instructions, fmt.Sprintf("For local %s call %s directly with the absolute path. It returns the media in the next turn. Do not use Bash or Read for media.", action, entry["name"]))
+		}
+	}
+	var mediaTools, otherTools []Object
+	for _, entry := range turn.Tools {
+		if entry["deferLoading"] == false {
+			mediaTools = append(mediaTools, entry)
+		} else {
+			otherTools = append(otherTools, entry)
+		}
+	}
+	turn.Tools = append(mediaTools, otherTools...)
 	turn.Instructions = strings.Join(instructions, "\n\n")
 	if len(req.Messages) == 0 || len(turn.Input) == 0 && len(turn.History) == 0 {
 		return turn, errors.New("empty conversation")
@@ -218,7 +243,7 @@ func translate(ctx context.Context, req Request, expand mediaExpander) (Turn, er
 	return turn, nil
 }
 
-func toolResult(ctx context.Context, b block, name string, current bool, expand mediaExpander) ([]Object, []Object, error) {
+func toolResult(ctx context.Context, b, call block, current bool, expand mediaExpander) ([]Object, []Object, error) {
 	items, err := blocks(b.Content)
 	if err != nil {
 		return nil, nil, err
@@ -231,17 +256,19 @@ func toolResult(ctx context.Context, b block, name string, current bool, expand 
 		switch item.Type {
 		case "text":
 			text := item.Text
-			if !b.IsError && (name == "mcp__astra-media__listen" || name == "mcp__astra-media__watch") {
-				inputs, err := expand(ctx, name, text)
-				if err != nil && current {
-					return nil, nil, err
-				}
-				if err != nil {
-					text = "Previous attachment unavailable."
-				}
-				if len(inputs) > 0 {
-					media = append(media, inputs...)
-					text = "Media attachment provided with the tool result."
+			if !b.IsError {
+				for _, attachment := range mediaAttachments(call, text) {
+					inputs, err := expand(ctx, attachment.name, attachment.marker)
+					if err != nil && current {
+						return nil, nil, err
+					}
+					if err != nil {
+						text = strings.ReplaceAll(text, attachment.marker, "Previous attachment unavailable.")
+					}
+					if len(inputs) > 0 {
+						media = append(media, inputs...)
+						text = strings.ReplaceAll(text, attachment.marker, "Media attachment provided with the tool result.")
+					}
 				}
 			}
 			output = append(output, Object{"type": "input_text", "text": text})

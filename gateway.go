@@ -75,7 +75,7 @@ func gateway(upstream *url.URL, translate func(context.Context, Request) (Turn, 
 			gatewayFailure(w, gatewayAPIError(err, &APIError{400, "invalid_request_error", "Invalid Messages request"}))
 			return
 		}
-		response := gatewayResponse{w: w, stream: req.Stream, id: "msg_" + rand.Text(), reason: "end_turn", content: []Object{}}
+		response := gatewayResponse{inputTokens: estimateTokens(req, len(body)), w: w, stream: req.Stream, id: "msg_" + rand.Text(), reason: "end_turn", content: []Object{}}
 		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
 		if err := response.generate(r.Context(), generate, turn, ticker.C); err != nil {
@@ -204,6 +204,9 @@ func (s *gatewayResponse) emit(e Event) error {
 	}
 	if e.Text != "" {
 		return s.writeText(e.Text)
+	}
+	if s.outputTokens == 0 {
+		s.outputTokens = (len(e.Arguments) + len(e.ToolName) + 3) / 4
 	}
 	return s.writeTool(e)
 }

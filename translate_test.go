@@ -77,7 +77,7 @@ func TestEffort(t *testing.T) {
 
 func TestDeferredTools(t *testing.T) {
 	turn := translated(t, `{"tools":[{"name":"mcp__astra-media__watch","description":"watch","defer_loading":true,"input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"x"}]}`)
-	if !reflect.DeepEqual(turn.Tools, []Object{{"type": "function", "name": "client_mcp__astra-media__watch", "description": "watch", "inputSchema": Object{"type": "object"}}}) {
+	if !reflect.DeepEqual(turn.Tools, []Object{{"type": "function", "name": "client_mcp__astra-media__watch", "description": "watch", "deferLoading": false, "inputSchema": Object{"type": "object"}}}) {
 		t.Fatal(turn.Tools)
 	}
 }
@@ -131,5 +131,47 @@ func TestRemoteImageError(t *testing.T) {
 	_, err := translate(t.Context(), Request{Messages: []Message{{Role: "user", Content: json.RawMessage(`[{"type":"image","source":{"type":"url","url":"https://example.com/file.png"}}]`)}}}, nil)
 	if _, ok := err.(*APIError); !ok {
 		t.Fatal(err)
+	}
+}
+
+func TestMediaToolsAreImmediatelyAvailable(t *testing.T) {
+	turn := translated(t, `{"tools":[{"name":"Bash","input_schema":{"type":"object"}},{"name":"mcp__astra-media__watch","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"Inspect the video"}]}`)
+	if turn.Tools[0]["name"] != "client_mcp__astra-media__watch" || turn.Tools[0]["deferLoading"] != false {
+		t.Fatal(turn.Tools)
+	}
+}
+
+func TestREPLMedia(t *testing.T) {
+	for _, test := range []struct {
+		name, script string
+		want         int
+	}{
+		{"called media", "self.log(await globalThis[\"mcp__astra-media__listen\"]({path:\"recording.mp3\"}))", 1},
+		{"other code", "self.log(await Read({file_path:\"recording.txt\"}))", 0},
+		{"different tool", "self.log(await globalThis[\"mcp__astra-media__watch\"]({path:\"movie.mp4\"}))", 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := mediaFixture(t, "voice.mp3", "-f", "lavfi", "-i", "sine=duration=0.5")
+			marker, failed := mediaRequest(t, "listen", path)
+			if failed {
+				t.Fatal("listen failed")
+			}
+			call, _ := json.Marshal([]Object{{"type": "tool_use", "name": "REPL", "id": "call", "input": Object{"code": test.script}}})
+			output, _ := json.Marshal([]Object{{"type": "tool_result", "tool_use_id": "call", "content": "<repl-output>\n<log>" + marker + "</log>\n<result/>\n</repl-output>"}})
+			req := Request{Messages: []Message{{"assistant", call}, {"user", output}}}
+			turn, err := translate(t.Context(), req, expandMedia)
+			if err != nil {
+				t.Fatal(err)
+			}
+			count := 0
+			for _, part := range turn.Input {
+				if part["type"] == "audio" {
+					count++
+				}
+			}
+			if count != test.want {
+				t.Fatalf("got %d audio inputs", count)
+			}
+		})
 	}
 }

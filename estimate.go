@@ -13,9 +13,9 @@ import (
 
 func estimateTokens(req Request, size int) int {
 	media := 0
-	calls := map[string]string{}
-	var inspect func(json.RawMessage, string)
-	inspect = func(raw json.RawMessage, tool string) {
+	calls := map[string]block{}
+	var inspect func(json.RawMessage, block)
+	inspect = func(raw json.RawMessage, tool block) {
 		items, _ := blocks(raw)
 		for _, b := range items {
 			switch b.Type {
@@ -29,23 +29,25 @@ func estimateTokens(req Request, size int) int {
 					media += 1024
 				}
 			case "tool_use":
-				calls[b.ID] = b.Name
+				calls[b.ID] = b
 			case "tool_result":
 				inspect(b.Content, calls[b.ToolID])
 			case "text":
-				if ref, _ := reference(tool, b.Text); ref != nil {
-					if ref.Sound {
-						media += int(math.Ceil(ref.Duration * 10))
-					}
-					if ref.Tool == "watch" {
-						media += int(math.Ceil(math.Min(32, ref.Duration*2))) * 510
+				for _, a := range mediaAttachments(tool, b.Text) {
+					if ref, _ := reference(a.name, a.marker); ref != nil {
+						if ref.Sound {
+							media += int(math.Ceil(ref.Duration * 10))
+						}
+						if ref.Tool == "watch" {
+							media += int(math.Ceil(math.Min(32, ref.Duration*2))) * 510
+						}
 					}
 				}
 			}
 		}
 	}
 	for _, m := range req.Messages {
-		inspect(m.Content, "")
+		inspect(m.Content, block{})
 	}
 	return (size+3)/4 + media
 }

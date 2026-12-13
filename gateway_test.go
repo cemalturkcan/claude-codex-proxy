@@ -335,3 +335,19 @@ func TestImageEncodingDoesNotInflateTokenEstimate(t *testing.T) {
 		t.Fatal("encoding bytes counted as text")
 	}
 }
+
+func TestToolUsageBeforeCodexTotals(t *testing.T) {
+	w := runAstra(t, false, []Event{{ToolName: "Read", ToolID: "call", Arguments: json.RawMessage(`{"path":"file"}`)}}, nil)
+	var response struct {
+		Usage struct {
+			Input  int `json:"input_tokens"`
+			Output int `json:"output_tokens"`
+		}
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.Usage.Input <= 0 || response.Usage.Output <= 0 {
+		t.Fatal(response.Usage)
+	}
+}
