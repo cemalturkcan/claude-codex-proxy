@@ -2,7 +2,7 @@ import { buildRequest } from "./request.js"
 
 const instructions = [
   "You are an independent, read-only advisor to the main assistant.",
-  "Use the conversation and past tool results as context. Answer only the final question.",
+  "Use the conversation and past tool results as context. The earlier requests were directed to the main assistant. Answer only the final independent review question. Give only your own assessment, with no model labels or simulated responses from other reviewers.",
   "Give your own recommendation and reasons. Do not execute actions, request or call tools, or consult other advisors."
 ].join(" ")
 
@@ -50,7 +50,7 @@ function advisorMessages(rows, question) {
   if (messages[0]?.role === "assistant") {
     messages.unshift({ role: "user", content: [text("Prior conversation follows.")] })
   }
-  append("user", [text(question)])
+  append("user", [text(`\n\nIndependent review question\n${question}`)])
   return messages
 }
 

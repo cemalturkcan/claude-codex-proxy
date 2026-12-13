@@ -53,7 +53,7 @@ test("preserves public tool history, errors and images in order without replayin
     assistant(text("Checking"), text('Read [a]\n{"file_path":"/a"}'), text('Read [b]\n{"file_path":"/b"}')),
     user(text("Tool error [b]"), text("missing"), text("Tool result [a]"), text("found"), image),
     assistant(text("I have a question.")),
-    user(text(event.question))
+    user(text(`\n\nIndependent review question\n${event.question}`))
   ])
 })
 
@@ -70,11 +70,11 @@ test("keeps public server tool output as context", async () => {
 
 test("a direct pending advisor call leaves only the actual user request and question", async () => {
   const { messages } = await prompt(user(text("Review")), assistant(call("pending", "Advisor", { question: event.question })))
-  assert.deepEqual(messages, [user(text("Review"), text(event.question))])
+  assert.deepEqual(messages, [user(text("Review"), text(`\n\nIndependent review question\n${event.question}`))])
 })
 
 test("an empty transcript still sends a user question", async () => {
-  assert.deepEqual((await prompt()).messages, [user(text(event.question))])
+  assert.deepEqual((await prompt()).messages, [user(text(`\n\nIndependent review question\n${event.question}`))])
 })
 
 test("an initial assistant message stays between two user turns", async () => {
@@ -96,7 +96,7 @@ test("starts all selected advisors on one snapshot and returns their answers in 
     seen.push(`${alias} done`)
     return `${alias} response`
   }, signal)
-  const expected = [user(text("Snapshot 1"), text(event.question))]
+  const expected = [user(text("Snapshot 1"), text(`\n\nIndependent review question\n${event.question}`))]
   assert.deepEqual(seen, [["opus", expected, true], ["astra", expected, true], "astra done", "opus done"])
   assert.equal(answer, "## Opus\nopus response\n\n## Astra\nastra response")
 })
@@ -122,13 +122,13 @@ test("converting media calls and results to text keeps local attachment referenc
   )
   assert.deepEqual(messages[1].content[0], text('REPL [a]\n{"code":"[media reference omitted]"}'))
   assert.deepEqual(messages[2], user(text("Tool result [a]"), text("<log>[media reference omitted]</log>"),
-    text("Tool result [b]"), text("[media reference omitted]"), text(event.question)))
+    text("Tool result [b]"), text("[media reference omitted]"), text(`\n\nIndependent review question\n${event.question}`)))
 })
 
 test("an empty tool response has a label without an invalid empty text block", async () => {
   const { messages } = await prompt(user(text("Run checks")), assistant(call("a", "Bash", { command: "true" })),
     user(result("a", "")))
-  assert.deepEqual(messages.at(-1), user(text("Tool result [a]"), text(event.question)))
+  assert.deepEqual(messages.at(-1), user(text("Tool result [a]"), text(`\n\nIndependent review question\n${event.question}`)))
 })
 
 test("retains fetched document text without encrypted metadata", async () => {
