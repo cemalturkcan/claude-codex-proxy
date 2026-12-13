@@ -1,39 +1,43 @@
 import { alias as modelAlias } from "./advisors.js"
-import { astra, openStream, events, transportFailure } from "./stream.js"
+import { astra, localTime } from "./fallback.js"
+import { socketPath } from "./route.js"
 
 async function askAstra($, { system, messages }, signal) {
-  const stream = openStream($, {
-    model: astra, system, messages, output_config: { effort: "high" }, tool_choice: { type: "none" }
-  }, signal)
-  let answer = ""
-  let state = "start"
-  let index = 0
-  for await (const event of events(stream)) {
-    if (signal.aborted || state === "done") return
-    const { type, content_block, delta } = event
-    if (type === "ping") continue
-    if (type.startsWith("content_block_") && event.index !== index) return
-    if (type === "message_start" && state === "start") {
-      state = "message"
-    } else if (type === "content_block_start" && state === "message") {
-      if (content_block.type !== "text") return
-      state = "text"
-    } else if (type === "content_block_delta" && state === "text") {
-      if (delta.type !== "text_delta" || typeof delta.text !== "string") return
-      answer += delta.text
-    } else if (type === "content_block_stop" && state === "text") {
-      index++
-      state = "message"
-    } else if (type === "message_delta" && state === "message" && delta.stop_reason === "end_turn") {
-      state = "stop"
-    } else if (type === "message_stop" && state === "stop") {
-      state = "done"
-    } else {
-      return
+  const socket = await socketPath($)
+  const key = (await $.session.id()) + "/advisor"
+  if (!socket || signal.aborted) return
+  const child = $.process.spawn({
+    argv: [
+      "/usr/bin/curl", "-q", "-sS", "--noproxy", "*", "--fail-with-body", "--unix-socket", socket,
+      "-H", "Content-Type: application/json", "-H", "x-astra-cache-key: " + key,
+      "-H", "x-astra-loop-key: " + key + "/" + crypto.randomUUID(),
+      "--data-binary", "@-", "http://astra.local/v1/messages"
+    ],
+    input: JSON.stringify({
+      model: astra, system, messages, output_config: { effort: "high" }, tool_choice: { type: "none" }, stream: false
+    })
+  })
+  let body = ""
+  for await (const { stream, text } of child) {
+    if (signal.aborted) return
+    if (stream === "stdout") body += text
+  }
+  const { code } = await child.result
+  const reply = JSON.parse(body)
+  if (code === 22 && reply.error?.type === "invalid_request_error") {
+    const match = /^Astra usage limit reached until (.+)\.$/.exec(reply.error.message)
+    if (match && Number.isFinite(Date.parse(match[1]))) {
+      return "Astra advisor unavailable until " + localTime(new Date(match[1]))
     }
   }
-  if (await transportFailure(stream)) return
-  if (state === "done") return answer
+  if (code !== 0 || reply.type !== "message" || reply.stop_reason !== "end_turn") return
+  let answer = ""
+  for (const block of reply.content) {
+    if (block.type === "thinking" || block.type === "redacted_thinking") continue
+    if (block.type !== "text" || typeof block.text !== "string") return
+    answer += block.text
+  }
+  return answer
 }
 
 async function askClaude($, model, { system, messages }, signal) {

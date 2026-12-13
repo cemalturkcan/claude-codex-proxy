@@ -88,31 +88,6 @@ test("keeps public search results without Claude's encrypted content or citation
   assert.deepEqual(request.messages[1], assistant(call, { ...block, content: [result] }, text("The news")))
 })
 
-test("forwards the selected model and effort without session or event metadata", async () => {
-  const $ = session()
-  const request = await buildRequest($, { ...step, effort: "xhigh", agentId: "worker" })
-  const { tools, ...body } = request
-  assert.deepEqual(body, {
-    model: step.model,
-    output_config: { effort: "xhigh" },
-    system: "",
-    messages: [user(text("hello"))],
-  })
-})
-
-test("leaves the gateway to choose effort for a numeric Claude budget", async () => {
-  const request = await buildRequest(session(), { ...step, effort: 8192 })
-  assert.equal(request.output_config, undefined)
-})
-
-test("sends each tool's current schema with the request", async () => {
-  const $ = session()
-  const inputSchema = { type: "object", properties: { path: { type: "string" } } }
-  $.tool.list = async () => [{ name: "Lookup", description: "Find a file", inputSchema, mcp: false }]
-  const request = await buildRequest($, step)
-  assert.deepEqual(request.tools, [{ name: "Lookup", description: "Find a file", input_schema: inputSchema }])
-})
-
 test("keeps public server tool output without encrypted data", async () => {
   const call = { type: "server_tool_use", id: "a", name: "code_execution", input: { code: "print(1)" } }
   const result = { type: "code_execution_tool_result", tool_use_id: "a" }
@@ -137,4 +112,16 @@ test("PDF attachments in prior tool output leave a readable history", async () =
   const tool = {type:"tool_result",tool_use_id:"read",content:[pdf]}
   const r = await buildRequest(session([user(tool),assistant(text("Reviewed")),user(text("Continue"))]), step)
   assert.deepEqual(r.messages[0],user({...tool,content:[text("Document content unavailable to Astra. Ask for text or images if needed.")]}))
+})
+
+test("only system and message history are built for the advisor", async () => {
+  const context = await buildRequest(session(), { ...step, effort: "high" })
+  assert.deepEqual(Object.keys(context).sort(), ["messages", "system"])
+})
+
+test("the advisory prompt uses Code Mode's actual tool names", async () => {
+  const $ = session()
+  $.tool.list = async () => ["Read", "Poll", "REPL"].map(name => ({ name }))
+  $.prompt.compose = async ({ tools }) => ({ sections: [{ text: tools.join(", ") }] })
+  assert.equal((await buildRequest($, step)).system, "Poll, REPL")
 })

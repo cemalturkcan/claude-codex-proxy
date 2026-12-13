@@ -1,4 +1,5 @@
-import { register as registerTurns } from "./register.js"
+import { register as registerFallback } from "./fallback.js"
+import { register as registerRoute } from "./route.js"
 import { configure, advisorsFor } from "./advisors.js"
 import { consult } from "./advice.js"
 import { ask } from "./provider.js"
@@ -20,7 +21,7 @@ async function runAdvisor($, e, next) {
 }
 
 export function register(on) {
-  registerTurns(on)
+  registerRoute(on, registerFallback(on))
   on("prompt.compose", async ($, e, next) => {
     const prompt = await next(e)
     if (!e.tools.includes("REPL") || !(await advisorsFor($, e.model)).length) return prompt

@@ -57,95 +57,107 @@ test("discards an answer received after cancellation", async () => {
   await assert.rejects(ask($, "opus", prompt, controller.signal), cancelled)
 })
 
-const start = { type: "message_start" }
-const block = { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }
-const text = value => ({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: value } })
-const close = { type: "content_block_stop", index: 0 }
-const reason = stop_reason => ({ type: "message_delta", delta: { stop_reason } })
-const stop = { type: "message_stop" }
-const reply = [start, block, text("Ye"), text("s."), close, reason("end_turn"), stop]
-const sse = events => events.map(event => `data: ${JSON.stringify(event)}\n\n`).join("")
-
-function stream(events, result = { ok: true, status: 200 }) {
-  async function* chunks() {
-    for (const text of sse(events)) yield { text }
-  }
-  return Object.assign(chunks(), { result: Promise.resolve(result) })
-}
-
-test("reads a fragmented Astra reply from the local gateway with tools disabled", async () => {
-  let request
-  const $ = { http: { stream(url, init, options) {
-    request = { url, body: JSON.parse(init.body), options }
-    return stream(reply)
-  } } }
-  assert.equal(await ask($, "astra", prompt, signal), answer.text)
-  assert.deepEqual(request, {
-    url: "http://127.0.0.1:18463/v1/messages",
-    body: { model: "gpt-6.3-astra", system, messages, output_config: { effort: "high" }, tool_choice: { type: "none" }, stream: true },
-    options: { signal }
-  })
-})
-
-for (const [name, events] of [
-  ["tool use mixed with text", [start, block, text("partial"), close, { type: "content_block_start", index: 1, content_block: { type: "tool_use" } }, reason("end_turn"), stop]],
-  ["tool arguments", [start, block, text("partial"), { type: "content_block_delta", delta: { type: "input_json_delta" } }, close, reason("end_turn"), stop]],
-  ["truncated messages", reply.slice(0, -1)],
-  ["an unfinished text block", [start, block, text("partial"), reason("end_turn"), stop]],
-  ["a token cutoff", [start, block, text("partial"), close, reason("max_tokens"), stop]],
-  ["a missing stop reason", [start, block, text("partial"), close, stop]],
-  ["a gateway error", [start, block, text("partial"), { type: "error", error: { message: "private" } }]],
-  ["late events", [...reply, text("extra")]],
-  ["blank text", [start, block, text("  "), close, reason("end_turn"), stop]]
-]) {
-  test(`rejects Astra replies with ${name}`, async () => {
-    const $ = { http: { stream: () => stream(events) } }
-    await assert.rejects(ask($, "astra", prompt, signal), failure)
-  })
-}
-
-test("rejects an unsuccessful HTTP response even with a complete message", async () => {
-  const $ = { http: { stream: () => stream(reply, { ok: false, status: 503 }) } }
-  await assert.rejects(ask($, "astra", prompt, signal), failure)
-})
-
-const largePrompt = { system: "ş".repeat(2 * 1024 * 1024), messages }
-
-test("passes oversized Astra requests on stdin", async () => {
-  let command
-  const $ = { process: { spawn(request) { command = request; return stream(reply, { code: 0 }) } } }
-  assert.equal(await ask($, "astra", largePrompt, signal), answer.text)
-  assert.equal(JSON.parse(command.input).system, largePrompt.system)
-})
-
-test("discards a complete answer when curl fails", async () => {
-  const $ = { process: { spawn: () => stream(reply, { code: 22 }) } }
-  await assert.rejects(ask($, "astra", largePrompt, signal), failure)
-})
-
-test("closes a large request on cancellation", async () => {
-  const controller = new AbortController()
-  let closed = false
-  let readPastAbort = false
-  async function* spawn() {
-    try {
-      yield { text: sse([start, block]) }
-      controller.abort()
-      yield { text: sse([text("partial")]) }
-      readPastAbort = true
-    } finally {
-      closed = true
-    }
-  }
-  await assert.rejects(ask({ process: { spawn } }, "astra", largePrompt, controller.signal), cancelled)
-  assert.equal(closed, true)
-  assert.equal(readPastAbort, false)
-})
-
 test("does not attribute an Opus answer to Fable", async () => {
   await assert.rejects(ask(claude({...answer, model:"claude-opus-5-5"}), "fable", prompt, signal), failure)
 })
 
 test("accepts the requested version of Fable", async () => {
   assert.equal(await ask(claude({...answer,model:"claude-fable-5-2"}),"fable",prompt,signal),answer.text)
+})
+
+const message = {
+  type: "message", stop_reason: "end_turn",
+  content: [{ type: "thinking", signature: "astra1.payload" }, { type: "text", text: "Ye" }, { type: "text", text: "s." }]
+}
+
+function gateway(body = message, code = 0) {
+  const calls = []
+  async function* chunks() {
+    yield { stream: "stderr", text: "diagnostic" }
+    const output = typeof body === "string" ? body : JSON.stringify(body)
+    yield { stream: "stdout", text: output.slice(0, 3) }
+    yield { stream: "stdout", text: output.slice(3) }
+  }
+  const $ = {
+    env: { get: async key => key === "ASTRA_GATEWAY_SOCKET" ? "/gateway.sock" : undefined },
+    session: { id: async () => "session" },
+    process: { spawn(command) {
+      calls.push(command)
+      return Object.assign(chunks(), { result: Promise.resolve({ code }) })
+    } }
+  }
+  return { $, calls }
+}
+
+test("reads only the answer from fragmented gateway JSON", async () => {
+  assert.equal(await ask(gateway().$, "astra", prompt, signal), "Yes.")
+})
+
+test("sends the non-streaming advisor body on stdin without tools", async () => {
+  const { $, calls } = gateway()
+  await ask($, "astra", prompt, signal)
+  assert.deepEqual(JSON.parse(calls[0].input), {
+    model: "gpt-6.3-astra", system, messages, output_config: { effort: "high" }, tool_choice: { type: "none" }, stream: false
+  })
+})
+
+test("curl uses the socket and per-call loop keys with a shared advisor cache", async () => {
+  const { $, calls } = gateway()
+  await Promise.all([ask($, "astra", prompt, signal), ask($, "astra", prompt, signal)])
+  const loops = calls.map(({ argv }) => {
+    assert.equal(argv[0], "/usr/bin/curl")
+    assert.equal(argv[argv.indexOf("--unix-socket") + 1], "/gateway.sock")
+    assert.equal(argv[argv.indexOf("--data-binary") + 1], "@-")
+    assert.ok(argv.includes("http://astra.local/v1/messages"))
+    assert.ok(argv.includes("x-astra-cache-key: session/advisor"))
+    return argv.find(arg => arg.startsWith("x-astra-loop-key: session/advisor/"))
+  })
+  assert.ok(loops.every(Boolean) && loops[0] !== loops[1])
+})
+
+test("Astra reads a prompt over four MiB through stdin", async () => {
+  const { $, calls } = gateway()
+  const large = "ş".repeat(2 * 1024 * 1024)
+  await ask($, "astra", { system: large, messages }, signal)
+  assert.equal(JSON.parse(calls[0].input).system.length, large.length)
+})
+
+test("reports the gateway's reset in local time", async () => {
+  const date = new Date("2030-01-02T03:04:05Z")
+  const { $ } = gateway({ type: "error", error: {
+    type: "invalid_request_error", message: "Astra usage limit reached until 2030-01-02T03:04:05Z."
+  } }, 22)
+  assert.equal(await ask($, "astra", prompt, signal), "Astra advisor unavailable until " + date.toTimeString().slice(0, 5))
+})
+
+for (const [name, body, code] of [
+  ["tool calls", { ...message, content: [...message.content, { type: "tool_use" }] }],
+  ["cutoff", { ...message, stop_reason: "max_tokens" }],
+  ["blank answer", { ...message, content: [{ type: "text", text: " " }] }],
+  ["truncated JSON", '{"type":'],
+  ["failed curl", message, 22],
+  ["unrelated error", { type: "error", error: { message: "private" } }, 22]
+]) {
+  test("rejects an Astra reply with " + name, async () => {
+    const { $, calls } = gateway(body, code)
+    await assert.rejects(ask($, "astra", prompt, signal), failure)
+    assert.equal(calls.length, 1)
+  })
+}
+
+test("cancelling the consultation closes the child before another pull", async () => {
+  const controller = new AbortController()
+  const { $ } = gateway()
+  const events = []
+  $.process.spawn = async function* () {
+    try {
+      controller.abort()
+      yield { stream: "stdout", text: "{" }
+      events.push("read after abort")
+    } finally {
+      events.push("closed")
+    }
+  }
+  await assert.rejects(ask($, "astra", prompt, controller.signal), cancelled)
+  assert.deepEqual(events, ["closed"])
 })

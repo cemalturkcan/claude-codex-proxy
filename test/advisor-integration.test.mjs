@@ -1,7 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { register } from "../plugin/hooks/index.js"
-import { availableTools } from "../plugin/hooks/tools.js"
 
 const tool = "mcp__astra-bridge__advisor"
 const signal = new AbortController().signal
@@ -75,13 +74,6 @@ test("off takes effect before the next consultation",async()=>{
   await run("command.run",{command:"advisors",args:"off"})
   await run("tool.run",{tool,question:"Review?"})
   assert.deepEqual(calls,[])
-})
-
-test("Code Mode can discover the advisor and call it through the REPL",async()=>{
-  const { $ }=await harness()
-  $.tool.list=async()=>[{name:"REPL",description:"Run JS"},{name:tool,description:"Advice"}]
-  const [repl]=await availableTools($,{})
-  assert.ok(repl.description.includes('globalThis["'+tool+'"]'))
 })
 
 test("registers /advisors on startup",async()=>{

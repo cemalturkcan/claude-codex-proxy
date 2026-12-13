@@ -1,5 +1,3 @@
-import { availableTools } from "./tools.js"
-
 function serverResult(content) {
   if (Array.isArray(content)) return content.map(({ type, title, url }) => ({ type, title, url }))
   const result = {}
@@ -44,14 +42,8 @@ async function conversation($, agentId) {
 
 export async function buildRequest($, e) {
   const messages = await conversation($, e.agentId)
-  const tools = await availableTools($, e)
-  const { sections } = await $.prompt.compose({ model: e.model, tools: tools.map(tool => tool.name) })
-  const request = {
-    model: e.model,
-    system: sections.map(section => section.text).join("\n\n"),
-    messages,
-    tools,
-  }
-  if (typeof e.effort === "string") request.output_config = { effort: e.effort }
-  return request
+  const names = (await $.tool.list()).map(tool => tool.name)
+  const tools = names.includes("REPL") ? names.filter(name => name === "REPL" || name === "Poll") : names
+  const { sections } = await $.prompt.compose({ model: e.model, tools })
+  return { system: sections.map(section => section.text).join("\n\n"), messages }
 }

@@ -1,12 +1,24 @@
 # Astra in Claude Code
 
-This local Claude Code mod handles GPT-6.3 Astra turns through the local Codex gateway. It forwards the active conversation, system prompt and available tools to the gateway when Astra is selected. Claude models continue through Claude Code's normal connection.
+Select GPT-6.3 Astra in `/model`. Press `s` for this session only. Enter saves the model for future sessions. Installation leaves your startup model and effort alone. Restart open Claude Code sessions after upgrading: they keep the previous plugin.
 
-Start with Opus 5.5 or Fable 5.2 for Code Mode. In `/model`, highlight GPT-6.3 Astra and press `s` to keep the startup default. Pressing Enter saves the selected model for future sessions. Starting directly on Astra uses ordinary tools.
+**Code Mode is decided at startup.** Start on a supported Claude model such as Opus 5.5, then switch to Astra. Claude Code supplies REPL and Poll with their own descriptions. Starting directly on Astra selects ordinary tools for the session.
 
-Claude Code owns tool execution and permissions. Server-side auto permission review requires Anthropic support.
+## Routing
 
-The local gateway must be running at 127.0.0.1:18463. Requests over the Claude mod HTTP body limit use the system curl executable with the request on standard input. Audio and video tools require the astra-media MCP server. Video is provided as sampled frames and audio.
+Claude Code builds the requests, streams the replies, handles retries and compaction, and owns tool execution and permissions. The `http.fetch` hook sends the engine's Astra messages and token counts to the local Codex gateway over `$XDG_RUNTIME_DIR/claude-codex-proxy/gateway.sock`. Set `ASTRA_GATEWAY_SOCKET` to use a separate socket for live checks. Check the gateway with `systemctl --user status claude-codex-proxy`. Audio and video tools require the astra-media MCP server.
+
+Claude requests keep their original destination. The hook strips Astra reasoning carriers before sending history to Claude. **If the plugin fails to load or an organization guard hides engine requests from it, the picker still lists Astra.** In that case the engine sends the Astra request to Anthropic, including history and carriers, and Anthropic rejects the unknown model.
+
+When any plugin hooks `http.fetch`, every plugin's `$.http.stream` response arrives in one piece. The engine's own model responses still stream.
+
+## Usage limits
+
+On an Astra usage limit the bridge switches to Opus 5.5 without changing your selected model or effort. The status line shows the local reset time. If content already appeared, the current step shows the native error and the next step uses Opus. After a mid-turn switch, Opus runs the rest of that turn without thinking because the API does not allow toggling it mid-turn. Compaction also uses Opus while limited.
+
+The main loop returns to Astra on the first user message after reset, never in the middle of a tool loop or on a background notification. The limit is shared across sessions. Signing in to a different Codex account can leave the old limit in effect until reset because the bridge learns the account hash from gateway replies.
+
+To retry Astra early, close the affected sessions, delete the plugin store entry `limitedUntil/<account hash>` for the hash in `astraAccount`, restart the gateway with `systemctl --user restart claude-codex-proxy`, then reopen Claude Code and submit a message. This clears the local record, not the provider's limit.
 
 ## Independent advisors
 
@@ -20,4 +32,4 @@ The main model decides when to call the advisor tool. Each selected reviewer rec
 
 Run `/advisors` to see the selections. On Opus, `/advisors astra` selects only Astra, `/advisors astra fable` selects both, and `/advisors off` turns off consultations for Opus. Changes apply to the next call and persist across sessions. The built-in `/advisor` command is separate. Leave it off to avoid duplicate consultations.
 
-Astra calls use the local Codex gateway. Opus and Fable calls use the current Claude Code client and count toward its usage. Claude Code limits advisor messages to 3.5 MiB. If a provider cannot answer, its entry reports the failure and any other answer remains available.
+Opus and Fable use the Claude Code client and count toward Claude usage. Their advisor messages are limited to 3.5 MiB. Astra uses curl over the gateway's Unix socket with the request on standard input, so that limit does not apply. Cancelling the consultation stops the child process. A limited Astra advisor reports its reset time instead of switching models. If one advisor fails, the other answer remains available.
