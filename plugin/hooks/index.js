@@ -2,7 +2,7 @@ import { register as registerTurns } from "./register.js"
 import { configure, advisorsFor } from "./advisors.js"
 import { consult } from "./advice.js"
 import { ask } from "./provider.js"
-import { advisorName, advisorSchema, advisorDescription } from "./tools.js"
+import { advisorCode, advisorName, advisorSchema, advisorDescription } from "./tools.js"
 
 async function runAdvisor($, e, next) {
   if (typeof e.question !== "string" || !e.question.trim()) {
@@ -21,6 +21,14 @@ async function runAdvisor($, e, next) {
 
 export function register(on) {
   registerTurns(on)
+  on("prompt.compose", async ($, e, next) => {
+    const prompt = await next(e)
+    if (!e.tools.includes("REPL") || !(await advisorsFor($, e.model)).length) return prompt
+    const tools = await $.tool.list()
+    if (!tools.some(t => t.name === advisorName)) return prompt
+    const section = { id: "astra-bridge:advisor", scope: "session", text: advisorCode }
+    return { sections: [...prompt.sections, section] }
+  })
   on("command.run", { command: "advisors" }, configure)
   on("session.start", async ($, e, next) => {
     await $.command.register({

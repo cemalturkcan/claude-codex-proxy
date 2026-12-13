@@ -25,6 +25,7 @@ const media = schema({ path: { type: "string", description: "Local media file pa
 export const advisorName = "mcp__astra-bridge__advisor"
 export const advisorSchema = schema({ question: string })
 export const advisorDescription = "Get independent read-only advice on a difficult decision, a persistent failure, or an important plan. Use when a second opinion would help. Ask a focused question. Configured advisors receive the current conversation, project instructions and tool results."
+export const advisorCode = `The advisor tool is available inside REPL. ${advisorDescription} Use one call for all selected reviewers: self.log(await globalThis["${advisorName}"]({question:"..."}))`
 const schemas = {
   [advisorName]: advisorSchema,
   Read: schema({ file_path: string }, { offset: number, limit: number, pages: string, allow_large: boolean }),
@@ -84,7 +85,7 @@ function replDescription(description, tools) {
   ]
   for (const { name, description } of tools) {
     if (schemas[name] === media) lines.push(`${description} self.log(await globalThis["${name}"]({path:"/absolute/path"}))`)
-    if (name === advisorName) lines.push(`${advisorDescription} self.log(await globalThis["${advisorName}"]({question:"..."}))`)
+    if (name === advisorName) lines.push(advisorCode)
     if (name === "Agent") lines.push("Delegate with await Agent({description, prompt}) when requested.")
   }
   return lines.join("\n")

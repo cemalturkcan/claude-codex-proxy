@@ -39,9 +39,9 @@ async function harness(model = "gpt-6.3-astra") {
     hooks.push({event,match,handle})
     return {catch(){}}
   })
-  const run = async (event, input={}) => {
+  const run = async (event, input={}, base={}) => {
     const matching = hooks.filter(h => h.event===event && Object.entries(h.match).every(([key,value])=>input[key]===value))
-    const go = (i,e) => matching[i] ? matching[i].handle($,e,Object.assign(next=>go(i+1,next),{signal})) : Promise.resolve({})
+    const go = (i,e) => matching[i] ? matching[i].handle($,e,Object.assign(next=>go(i+1,next),{signal})) : Promise.resolve(base)
     return go(0,input)
   }
   await run("session.start")
@@ -87,4 +87,21 @@ test("Code Mode can discover the advisor and call it through the REPL",async()=>
 test("registers /advisors on startup",async()=>{
   const {commands}=await harness()
   assert.deepEqual(commands,["advisors"])
+})
+
+test("Claude sees the advisor entry point in Code Mode", async () => {
+  const {run,$}=await harness("claude-opus-5-5")
+  $.tool.list=async()=>[{name:tool},{name:"REPL"}]
+  const section={id:"intro",text:"Existing prompt",scope:"shared"}
+  const result=await run("prompt.compose",{model:"claude-opus-5-5",tools:["REPL"]},{sections:[section]})
+  assert.deepEqual(result.sections[0],section)
+  assert.match(result.sections.at(-1).text,/globalThis\["mcp__astra-bridge__advisor"\]/)
+})
+
+test("Code Mode leaves a disabled advisor out of the prompt", async () => {
+  const {run,$}=await harness("claude-opus-5-5")
+  $.tool.list=async()=>[{name:tool},{name:"REPL"}]
+  await run("command.run",{command:"advisors",args:"off"})
+  const result=await run("prompt.compose",{model:"claude-opus-5-5",tools:["REPL"]},{sections:[]})
+  assert.deepEqual(result.sections,[])
 })
