@@ -204,7 +204,7 @@ func (b *Backend) modelList(ctx context.Context, pin Identity, force bool) (map[
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if entry.list == nil {
+	if entry.list == nil || entry.err != nil && !classify(entry.err, failureContext{now: b.now()}).retryable() {
 		return nil, false, entry.err
 	}
 	return entry.list, entry.err == nil, nil

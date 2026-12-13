@@ -23,6 +23,7 @@ var version = "dev"
 
 const (
 	maxBodyBytes = 256 << 20
+	maxMessage   = 200
 	commitAfter  = 60 * time.Second
 	pingEvery    = 15 * time.Second
 	deltaEvery   = 60 * time.Second
@@ -365,6 +366,7 @@ func (g *Gateway) fly(key requestKey, f *flight, x *exchange) {
 
 func (g *Gateway) verdict(x *exchange, err error) failureReply {
 	reply := classify(err, failureContext{estimate: x.estimate, model: x.req.Model, now: g.clock.Now()})
+	reply.APIError = &APIError{reply.Status, reply.Kind, g.clean(reply.Message)}
 	if !reply.limit.IsZero() {
 		g.mu.Lock()
 		g.limits[x.pin] = reply.limit
@@ -372,6 +374,17 @@ func (g *Gateway) verdict(x *exchange, err error) failureReply {
 	}
 	g.logger.Printf("astra: %d %s", reply.Status, reply.Kind)
 	return reply
+}
+
+func (g *Gateway) clean(message string) string {
+	printable := strings.Map(func(r rune) rune {
+		if r < 0x20 || r > 0x7e {
+			return -1
+		}
+		return r
+	}, message)
+	cleaned := g.auth.Redact(printable)
+	return cleaned[:min(len(cleaned), maxMessage)]
 }
 
 func (g *Gateway) limitedUntil(pin Identity) (time.Time, bool) {

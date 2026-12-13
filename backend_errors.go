@@ -354,7 +354,8 @@ func (f *backendFailure) reply(c failureContext) failureReply {
 		return invalid("ChatGPT quota exhausted (" + f.has(quotaCodes...) + ").")
 	case f.has(policyCodes...) != "":
 		return plain(declined(f.has(policyCodes...)))
-	case f.has("context_length_exceeded") != "" || f.status == http.StatusRequestEntityTooLarge:
+	case f.has("context_length_exceeded") != "" && f.at(http.StatusBadRequest, http.StatusRequestEntityTooLarge),
+		f.source == fromHTTP && f.status == http.StatusRequestEntityTooLarge:
 		return plain(overflow(c.estimate))
 	case f.has(overloadCodes...) != "" && f.at(http.StatusServiceUnavailable, http.StatusTooManyRequests):
 		return plain(&APIError{529, "overloaded_error", "Astra backend is overloaded (" + f.has(overloadCodes...) + ")."})
