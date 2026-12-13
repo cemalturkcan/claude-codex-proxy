@@ -351,6 +351,17 @@ func TestStreamReasoningOpenAtCompletionSendsTheMissingSummary(t *testing.T) {
 		messageDelta("end_turn", usage300), messageStop)
 }
 
+func TestStreamCompletionSendsMissingReasoningSummaryBeforeHeldMessage(t *testing.T) {
+	item := reasoningItem("rs_1", "thought")
+	env, body := streamOf(t, reasoningAdded, itemDone(1, backendMessage("msg_1", "held")), completedWithOutput(item))
+	sig := carrierSignature(env.account(), "gpt-6.3-astra", json.RawMessage(item))
+	wantEvents(t, body,
+		messageStart("msg_TEST2"),
+		thinkingStart(0), thinkingDeltaOut(0, "thought"), signatureOut(0, sig), blockStop(0),
+		textStart(1), textDeltaOut(1, "held"), blockStop(1),
+		messageDelta("end_turn", usage300), messageStop)
+}
+
 func TestStreamReasoningOpenAtCompletionSendsOnlyUnsentSummaryParts(t *testing.T) {
 	item := reasoningItem("rs_1", "step one", "step two")
 	env, body := streamOf(t, reasoningAdded, summaryDone("rs_1", 0, "step one"), completedWithOutput(item))
