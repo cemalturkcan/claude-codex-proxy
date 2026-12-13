@@ -473,6 +473,18 @@ func TestKeptDetachedResultIsReservedByOneLaterRequest(t *testing.T) {
 	}
 }
 
+func TestKeptDetachedResultGoesToTheWaitingRequestWhenAFlushFails(t *testing.T) {
+	env := newTestEnv(t, okText, freshText)
+	env.gateway.ServeHTTP(brokenWriter{httptest.NewRecorder()}, loopRequest(detachedBody, "x-astra-detach", "1"))
+	w := env.competingDelivery(t, io.ErrClosedPipe, detachedBody, "x-astra-detach", "1")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"text":"ok"`) {
+		t.Fatalf("second request got %d %s", w.Code, w.Body.String())
+	}
+	if n := len(env.codex.posts()); n != 1 {
+		t.Fatalf("%d backend requests", n)
+	}
+}
+
 func TestKeptDetachedResultSurvivesAFailedFlush(t *testing.T) {
 	env := newTestEnv(t, okText, okText)
 	env.gateway.ServeHTTP(brokenWriter{httptest.NewRecorder()}, loopRequest(detachedBody, "x-astra-detach", "1"))
