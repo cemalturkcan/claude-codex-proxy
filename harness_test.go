@@ -196,6 +196,26 @@ func (f *fakeClock) After(d time.Duration) (<-chan time.Time, func()) {
 	}
 }
 
+func (f *fakeClock) armed(t *testing.T, d time.Duration) {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	for {
+		f.mu.Lock()
+		for _, timer := range f.timers {
+			if timer.d == d && !timer.stopped {
+				f.mu.Unlock()
+				return
+			}
+		}
+		f.mu.Unlock()
+		select {
+		case <-f.added:
+		case <-deadline:
+			t.Fatalf("no %v timer armed", d)
+		}
+	}
+}
+
 func (f *fakeClock) fire(t *testing.T, d time.Duration) {
 	t.Helper()
 	deadline := time.After(5 * time.Second)

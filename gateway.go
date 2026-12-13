@@ -24,6 +24,8 @@ const (
 	maxBodyBytes = 256 << 20
 	commitAfter  = 60 * time.Second
 	pingEvery    = 15 * time.Second
+	detachedCap  = 30 * time.Minute
+	keepDetached = 10 * time.Minute
 	recallFor    = 2 * time.Minute
 	base62       = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 )
@@ -33,6 +35,8 @@ const threadNotFound = "{\"type\":\"error\",\"error\":{\"type\":\"not_found_erro
 var (
 	errNotFound    = &APIError{404, "not_found_error", "Not found."}
 	errInvalidBody = &APIError{400, "invalid_request_error", "Invalid Messages request body."}
+	errDetachedCap = &APIError{500, "api_error", "Astra request took longer than 30 minutes."}
+	errCapReached  = errors.New("detached request cap reached")
 )
 
 type clock interface {
@@ -73,6 +77,41 @@ type Gateway struct {
 	mu      sync.Mutex
 	limits  map[Identity]time.Time
 	recalls map[requestKey]recalled
+	flights map[requestKey]*flight
+}
+
+type flight struct {
+	done   chan struct{}
+	taken  chan struct{}
+	result *bufferedResponse
+	ok     bool
+}
+
+type bufferedResponse struct {
+	header http.Header
+	status int
+	body   bytes.Buffer
+}
+
+func (b *bufferedResponse) Header() http.Header { return b.header }
+
+func (b *bufferedResponse) WriteHeader(status int) {
+	if b.status == 0 {
+		b.status = status
+	}
+}
+
+func (b *bufferedResponse) Write(p []byte) (int, error) {
+	b.WriteHeader(http.StatusOK)
+	return b.body.Write(p)
+}
+
+func (b *bufferedResponse) writeTo(w http.ResponseWriter) {
+	for name, values := range b.header {
+		w.Header()[name] = values
+	}
+	w.WriteHeader(b.status)
+	w.Write(b.body.Bytes())
 }
 
 type requestKey struct {
@@ -87,7 +126,7 @@ type recalled struct {
 }
 
 func NewGateway(ctx context.Context, auth *AuthStore, backend *Backend, expand mediaExpander) *Gateway {
-	return &Gateway{ctx: ctx, auth: auth, backend: backend, expand: expand, clock: realClock{}, idle: defaultIdle, newID: randomID, logger: log.Default(), limits: map[Identity]time.Time{}, recalls: map[requestKey]recalled{}}
+	return &Gateway{ctx: ctx, auth: auth, backend: backend, expand: expand, clock: realClock{}, idle: defaultIdle, newID: randomID, logger: log.Default(), limits: map[Identity]time.Time{}, recalls: map[requestKey]recalled{}, flights: map[requestKey]*flight{}}
 }
 
 func writeJSON(w http.ResponseWriter, status int, body []byte) {
@@ -178,7 +217,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (g *Gateway) messages(w http.ResponseWriter, r *http.Request, req Request, body []byte, estimate int) {
 	ctx := r.Context()
 	x := &exchange{g: g, ctx: ctx, req: req, estimate: estimate, ids: requestIDsFor(r.Header.Get("x-astra-cache-key"), r.Header.Get("x-astra-loop-key"))}
-	hash, _, hashed := bodyHash(body)
+	hash, streamFalse, hashed := bodyHash(body)
 	if req.Stream {
 		x.commitC, x.stopCommit = g.clock.After(commitAfter)
 		defer x.stopCommit()
@@ -198,6 +237,10 @@ func (g *Gateway) messages(w http.ResponseWriter, r *http.Request, req Request, 
 		}
 		if until, limited := g.limitedUntil(x.pin); limited {
 			writeReply(w, usageLimited(until))
+			return
+		}
+		if hashed && streamFalse && r.Header.Get("x-astra-detach") == "1" {
+			g.detached(w, x, key)
 			return
 		}
 		err = x.prepare()
@@ -241,6 +284,80 @@ func (g *Gateway) recall(key requestKey) (failureReply, bool) {
 	}
 	delete(g.recalls, key)
 	return entry.reply, g.clock.Now().Sub(entry.at) < recallFor
+}
+
+func (g *Gateway) detached(w http.ResponseWriter, x *exchange, key requestKey) {
+	client := x.ctx
+	g.mu.Lock()
+	f := g.flights[key]
+	if f == nil {
+		f = &flight{done: make(chan struct{}), taken: make(chan struct{})}
+		g.flights[key] = f
+		own := *x
+		go g.fly(key, f, &own)
+	}
+	g.mu.Unlock()
+	select {
+	case <-f.done:
+		g.take(key, f)
+		f.result.writeTo(w)
+	case <-client.Done():
+		g.logger.Printf("astra: client left a detached request; it keeps running")
+	}
+}
+
+func (g *Gateway) take(key requestKey, f *flight) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.flights[key] == f {
+		delete(g.flights, key)
+		close(f.taken)
+	}
+}
+
+func (g *Gateway) fly(key requestKey, f *flight, x *exchange) {
+	ctx, cancel := context.WithCancelCause(g.ctx)
+	capC, stopCap := g.clock.After(detachedCap)
+	go func() {
+		select {
+		case <-capC:
+			cancel(errCapReached)
+		case <-ctx.Done():
+		}
+	}()
+	buffer := &bufferedResponse{header: http.Header{}}
+	x.ctx = ctx
+	x.sink = &jsonSink{w: buffer, id: g.newID("msg_"), model: x.req.Model}
+	err := x.prepare()
+	if err == nil {
+		err = x.run()
+	}
+	stopCap()
+	if err != nil {
+		reply := g.verdict(x, err)
+		if errors.Is(context.Cause(ctx), errCapReached) {
+			reply = failureReply{APIError: errDetachedCap}
+		}
+		x.sink.fail(reply)
+	}
+	cancel(context.Canceled)
+	g.mu.Lock()
+	f.result, f.ok = buffer, err == nil
+	if !f.ok && g.flights[key] == f {
+		delete(g.flights, key)
+	}
+	close(f.done)
+	g.mu.Unlock()
+	if !f.ok {
+		return
+	}
+	keepC, stopKeep := g.clock.After(keepDetached)
+	select {
+	case <-keepC:
+		g.take(key, f)
+	case <-f.taken:
+		stopKeep()
+	}
 }
 
 func (g *Gateway) verdict(x *exchange, err error) failureReply {
