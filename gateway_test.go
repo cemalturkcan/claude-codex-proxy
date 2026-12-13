@@ -23,11 +23,11 @@ func itoa(n int) string { return strconv.Itoa(n) }
 
 func estimateBody(t *testing.T, body string) int {
 	t.Helper()
-	var req Request
-	if err := json.Unmarshal([]byte(body), &req); err != nil {
-		t.Fatal(err)
+	parsed, ok := parseRequest([]byte(body))
+	if !ok {
+		t.Fatal("unparsable body")
 	}
-	return estimateTokens(req, len(body))
+	return requestEstimate(parsed.Request)
 }
 
 var okText = sse(itemDone(0, backendMessage("msg_1", "ok")), completedEvent(""))
@@ -572,6 +572,7 @@ type failingWriter struct {
 
 func (f *failingWriter) Header() http.Header { return f.header }
 func (f *failingWriter) WriteHeader(int)     {}
+func (f *failingWriter) Flush()              {}
 func (f *failingWriter) Write(p []byte) (int, error) {
 	f.writes++
 	if f.writes > 1 {
@@ -590,8 +591,9 @@ func TestClientWriteFailureCancelsBackend(t *testing.T) {
 	before := goroutines()
 	r := httptest.NewRequest(http.MethodPost, "http://astra.local/v1/messages", strings.NewReader(plainRequest))
 	done := make(chan struct{})
+	writer := &failingWriter{header: http.Header{}}
 	go func() {
-		env.gateway.ServeHTTP(&failingWriter{header: http.Header{}}, r)
+		env.gateway.ServeHTTP(writer, r)
 		close(done)
 	}()
 	select {
@@ -606,6 +608,9 @@ func TestClientWriteFailureCancelsBackend(t *testing.T) {
 	}
 	if len(env.codex.posts()) != 1 {
 		t.Fatal("retried")
+	}
+	if writer.writes < 2 {
+		t.Fatalf("handler stopped after %d writes, before the failing one", writer.writes)
 	}
 	waitGoroutines(t, before+2)
 }

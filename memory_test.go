@@ -235,23 +235,21 @@ func TestContinuationUsageLimitSetsTheQuota(t *testing.T) {
 }
 
 func TestBodyHashIgnoresStreamAndOuterWhitespace(t *testing.T) {
-	a, _, okA := bodyHash([]byte(` {"a":1,"stream":true,"b":[1, 2]}`))
-	b, _, okB := bodyHash([]byte(`{"a": 1, "b":[1,2], "stream": false}` + "\t\t "))
-	if !okA || !okB || a != b {
-		t.Fatal(a, b)
+	a, okA := parseRequest([]byte(` {"a":1,"stream":true,"b":[1, 2]}`))
+	b, okB := parseRequest([]byte(`{"a": 1, "b":[1,2], "stream": false}` + "\t\t "))
+	if !okA || !okB || a.hash != b.hash {
+		t.Fatal(a.hash, b.hash)
 	}
 }
 
 func TestBodyHashReportsExplicitStreamFalse(t *testing.T) {
-	_, streamFalse, _ := bodyHash([]byte(`{"a":1,"stream":false}`))
-	if !streamFalse {
+	if p, _ := parseRequest([]byte(`{"a":1,"stream":false}`)); !p.streamFalse {
 		t.Fatal("stream false not seen")
 	}
 }
 
 func TestBodyHashTreatsAbsentStreamAsNotFalse(t *testing.T) {
-	_, streamFalse, _ := bodyHash([]byte(`{"a":1}`))
-	if streamFalse {
+	if p, _ := parseRequest([]byte(`{"a":1}`)); p.streamFalse {
 		t.Fatal("absent stream read as false")
 	}
 }

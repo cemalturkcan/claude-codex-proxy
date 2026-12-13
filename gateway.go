@@ -80,7 +80,7 @@ type Gateway struct {
 
 	mu      sync.Mutex
 	limits  map[Identity]time.Time
-	recalls map[requestKey]recalled
+	recalls map[requestKey]*recalled
 	flights map[requestKey]*flight
 }
 
@@ -110,12 +110,15 @@ func (b *bufferedResponse) Write(p []byte) (int, error) {
 	return b.body.Write(p)
 }
 
-func (b *bufferedResponse) writeTo(w http.ResponseWriter) {
+func (b *bufferedResponse) writeTo(w http.ResponseWriter) error {
 	for name, values := range b.header {
 		w.Header()[name] = values
 	}
 	w.WriteHeader(b.status)
-	w.Write(b.body.Bytes())
+	if _, err := w.Write(b.body.Bytes()); err != nil {
+		return err
+	}
+	return http.NewResponseController(w).Flush()
 }
 
 type requestKey struct {
@@ -130,13 +133,14 @@ type recalled struct {
 }
 
 func NewGateway(ctx context.Context, auth *AuthStore, backend *Backend, expand mediaExpander) *Gateway {
-	return &Gateway{ctx: ctx, auth: auth, backend: backend, expand: expand, clock: realClock{}, idle: defaultIdle, newID: randomID, logger: log.Default(), limits: map[Identity]time.Time{}, recalls: map[requestKey]recalled{}, flights: map[requestKey]*flight{}}
+	return &Gateway{ctx: ctx, auth: auth, backend: backend, expand: expand, clock: realClock{}, idle: defaultIdle, newID: randomID, logger: log.Default(), limits: map[Identity]time.Time{}, recalls: map[requestKey]*recalled{}, flights: map[requestKey]*flight{}}
 }
 
-func writeJSON(w http.ResponseWriter, status int, body []byte) {
+func writeJSON(w http.ResponseWriter, status int, body []byte) error {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	w.Write(append(body, '\n'))
+	_, err := w.Write(append(body, '\n'))
+	return err
 }
 
 type errorBody struct {
@@ -153,15 +157,15 @@ func errorJSON(kind, message string) []byte {
 	return encodeJSON(body)
 }
 
-func writeFailure(w http.ResponseWriter, err *APIError) {
-	writeJSON(w, err.Status, errorJSON(err.Kind, err.Message))
+func writeFailure(w http.ResponseWriter, err *APIError) error {
+	return writeJSON(w, err.Status, errorJSON(err.Kind, err.Message))
 }
 
-func writeReply(w http.ResponseWriter, reply failureReply) {
+func writeReply(w http.ResponseWriter, reply failureReply) error {
 	for name, values := range reply.header {
 		w.Header()[name] = values
 	}
-	writeFailure(w, reply.APIError)
+	return writeFailure(w, reply.APIError)
 }
 
 func readBody(r *http.Request) ([]byte, error) {
@@ -187,6 +191,9 @@ func readBody(r *http.Request) ([]byte, error) {
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("request-id", g.newID("req_"))
 	w.Header().Set("x-astra-version", version)
+	if pin, err := g.auth.Pin(); err == nil {
+		w.Header().Set("x-astra-account", pin.Hash())
+	}
 	path := r.URL.Path
 	if r.Method != http.MethodPost || path != "/v1/messages" && path != "/v1/messages/count_tokens" {
 		writeFailure(w, errNotFound)
@@ -197,31 +204,30 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeReply(w, classify(err, failureContext{now: g.clock.Now()}))
 		return
 	}
-	var req Request
-	if json.Unmarshal(body, &req) != nil {
+	parsed, ok := parseRequest(body)
+	if !ok {
 		writeFailure(w, errInvalidBody)
 		return
 	}
+	req := parsed.Request
 	if path == "/v1/messages/count_tokens" {
-		if pin, err := g.auth.Pin(); err == nil {
-			w.Header().Set("x-astra-account", pin.Hash())
-		}
 		writeJSON(w, http.StatusOK, encodeJSON(struct {
 			InputTokens int `json:"input_tokens"`
-		}{estimateTokens(req, len(body))}))
+		}{requestEstimate(req)}))
 		return
 	}
 	if req.Thread != nil && req.Thread.Type == "continue" {
 		writeJSON(w, http.StatusNotFound, []byte(threadNotFound))
 		return
 	}
-	g.messages(w, r, req, body, estimateTokens(req, len(body)))
+	g.messages(w, r, parsed)
 }
 
-func (g *Gateway) messages(w http.ResponseWriter, r *http.Request, req Request, body []byte, estimate int) {
-	ctx := r.Context()
-	x := &exchange{g: g, ctx: ctx, req: req, estimate: estimate, ids: requestIDsFor(r.Header.Get("x-astra-cache-key"), r.Header.Get("x-astra-loop-key"))}
-	hash, streamFalse, hashed := bodyHash(body)
+func (g *Gateway) messages(w http.ResponseWriter, r *http.Request, parsed parsedRequest) {
+	req := parsed.Request
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	x := &exchange{g: g, ctx: ctx, cancel: cancel, req: req, estimate: requestEstimate(req), ids: requestIDsFor(r.Header.Get("x-astra-cache-key"), r.Header.Get("x-astra-loop-key"))}
 	if req.Stream {
 		x.commitC, x.stopCommit = g.clock.After(commitAfter)
 		defer x.stopCommit()
@@ -231,23 +237,20 @@ func (g *Gateway) messages(w http.ResponseWriter, r *http.Request, req Request, 
 	}
 	defer x.stopTimers()
 	err := x.pinIdentity(w)
-	key := requestKey{x.pin, x.ids.Thread, hash}
+	key := requestKey{x.pin, x.ids.Thread, parsed.hash}
 	if err == nil {
-		if hashed && !req.Stream {
-			if reply, ok := g.recall(key); ok {
-				writeReply(w, reply)
-				return
-			}
+		if !req.Stream && g.deliverRecalled(w, key) {
+			return
 		}
 		if until, limited := g.limitedUntil(x.pin); limited {
 			writeReply(w, usageLimited(until))
 			return
 		}
-		if hashed && streamFalse && r.Header.Get("x-astra-detach") == "1" {
+		if parsed.streamFalse && r.Header.Get("x-astra-detach") == "1" {
 			g.detached(w, x, key)
 			return
 		}
-		err = x.prepare()
+		err = x.await(x.prepare)
 	}
 	if err == nil {
 		err = x.run()
@@ -256,15 +259,15 @@ func (g *Gateway) messages(w http.ResponseWriter, r *http.Request, req Request, 
 		return
 	}
 	var writeErr *clientWriteError
-	if ctx.Err() != nil || errors.As(err, &writeErr) {
+	if r.Context().Err() != nil || errors.As(err, &writeErr) {
 		g.logger.Printf("astra: client left before the response finished")
 		return
 	}
 	reply := g.verdict(x, err)
-	x.sink.fail(reply)
-	if hashed && x.sink.committed() && !reply.retryable() {
+	if x.sink.committed() && !reply.retryable() {
 		g.remember(key, reply)
 	}
+	x.sink.fail(reply)
 }
 
 func (g *Gateway) remember(key requestKey, reply failureReply) {
@@ -276,18 +279,28 @@ func (g *Gateway) remember(key requestKey, reply failureReply) {
 			delete(g.recalls, k)
 		}
 	}
-	g.recalls[key] = recalled{at: now, reply: reply}
+	g.recalls[key] = &recalled{at: now, reply: reply}
 }
 
-func (g *Gateway) recall(key requestKey) (failureReply, bool) {
+func (g *Gateway) deliverRecalled(w http.ResponseWriter, key requestKey) bool {
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	entry, ok := g.recalls[key]
-	if !ok {
-		return failureReply{}, false
+	if ok && g.clock.Now().Sub(entry.at) >= recallFor {
+		delete(g.recalls, key)
+		ok = false
 	}
-	delete(g.recalls, key)
-	return entry.reply, g.clock.Now().Sub(entry.at) < recallFor
+	g.mu.Unlock()
+	if !ok {
+		return false
+	}
+	if writeReply(w, entry.reply) == nil && http.NewResponseController(w).Flush() == nil {
+		g.mu.Lock()
+		if g.recalls[key] == entry {
+			delete(g.recalls, key)
+		}
+		g.mu.Unlock()
+	}
+	return true
 }
 
 func (g *Gateway) detached(w http.ResponseWriter, x *exchange, key requestKey) {
@@ -303,8 +316,9 @@ func (g *Gateway) detached(w http.ResponseWriter, x *exchange, key requestKey) {
 	g.mu.Unlock()
 	select {
 	case <-f.done:
-		g.take(key, f)
-		f.result.writeTo(w)
+		if f.result.writeTo(w) == nil && f.ok {
+			g.take(key, f)
+		}
 	case <-client.Done():
 		g.logger.Printf("astra: client left a detached request; it keeps running")
 	}
@@ -330,9 +344,9 @@ func (g *Gateway) fly(key requestKey, f *flight, x *exchange) {
 		}
 	}()
 	buffer := &bufferedResponse{header: http.Header{}}
-	x.ctx = ctx
+	x.ctx, x.cancel = ctx, func() { cancel(context.Canceled) }
 	x.sink = &jsonSink{w: buffer, id: g.newID("msg_"), model: x.req.Model}
-	err := x.prepare()
+	err := x.await(x.prepare)
 	if err == nil {
 		err = x.run()
 	}
@@ -358,6 +372,9 @@ func (g *Gateway) fly(key requestKey, f *flight, x *exchange) {
 	keepC, stopKeep := g.clock.After(keepDetached)
 	select {
 	case <-keepC:
+		g.take(key, f)
+	case <-g.ctx.Done():
+		stopKeep()
 		g.take(key, f)
 	case <-f.taken:
 		stopKeep()
@@ -401,6 +418,7 @@ func (g *Gateway) limitedUntil(pin Identity) (time.Time, bool) {
 type exchange struct {
 	g          *Gateway
 	ctx        context.Context
+	cancel     context.CancelFunc
 	req        Request
 	estimate   int
 	pin        Identity
@@ -445,6 +463,8 @@ func (x *exchange) watchLiveness() {
 			return
 		}
 		x.live = true
+		x.sink.wrote()
+		x.sink.contentDelta()
 		if x.commitC != nil {
 			x.stopCommit()
 			x.commitC = nil
@@ -485,6 +505,76 @@ func (x *exchange) prepare() error {
 	return nil
 }
 
+func (x *exchange) await(work func() error) error {
+	done := make(chan error, 1)
+	go func() { done <- work() }()
+	for {
+		var err error
+		select {
+		case err := <-done:
+			return err
+		case <-x.ctx.Done():
+			<-done
+			return x.ctx.Err()
+		case <-x.commitC:
+			err = x.commitNow()
+		case <-x.pingC:
+			err = x.pingNow()
+		case <-x.deltaC:
+			err = x.keepaliveNow()
+		}
+		if err != nil {
+			x.cancel()
+			<-done
+			return err
+		}
+	}
+}
+
+func (x *exchange) commitNow() error {
+	x.commitC = nil
+	if err := x.sink.commitIdle(); err != nil {
+		return err
+	}
+	x.watchLiveness()
+	return nil
+}
+
+func (x *exchange) pingNow() error {
+	if err := x.sink.ping(); err != nil {
+		return err
+	}
+	x.watchLiveness()
+	return nil
+}
+
+func (x *exchange) keepaliveNow() error {
+	if err := x.sink.keepalive(); err != nil {
+		return err
+	}
+	x.watchLiveness()
+	return nil
+}
+
+func (x *exchange) step(body []byte) (streamState, *responseStream, error) {
+	var stream *backendStream
+	err := x.await(func() (err error) {
+		stream, err = x.g.backend.Open(x.ctx, x.pin, x.ids, x.shape.Lite, body, x.g.idle)
+		return err
+	})
+	if err != nil {
+		var failure *backendFailure
+		if errors.As(err, &failure) && refreshesModels(failure) {
+			x.g.backend.staleModels(x.pin)
+		}
+		return streaming, nil, err
+	}
+	defer stream.close()
+	rs := newResponseStream(x.sink, x.account, x.req.Model)
+	state, err := x.consume(stream, rs)
+	return state, rs, err
+}
+
 func (x *exchange) run() error {
 	input := x.tr.Input
 	output := 0
@@ -493,17 +583,7 @@ func (x *exchange) run() error {
 			return errContinuations
 		}
 		body := requestBody(x.req.Model, x.shape, x.tr, input, x.ids.Cache)
-		stream, err := x.g.backend.Open(x.ctx, x.pin, x.ids, x.shape.Lite, body, x.g.idle)
-		if err != nil {
-			var failure *backendFailure
-			if errors.As(err, &failure) && refreshesModels(failure) {
-				x.g.backend.staleModels(x.pin)
-			}
-			return withTool(err, body)
-		}
-		rs := newResponseStream(x.sink, x.account, x.req.Model)
-		state, err := x.consume(stream, rs)
-		stream.close()
+		state, rs, err := x.step(body)
 		if err != nil {
 			return withTool(err, body)
 		}
@@ -587,21 +667,17 @@ func (x *exchange) consume(stream *backendStream, rs *responseStream) (streamSta
 			}
 			return streaming, rs.ended(errStreamCut)
 		case <-x.commitC:
-			x.commitC = nil
-			if err := x.sink.commitIdle(); err != nil {
+			if err := x.commitNow(); err != nil {
 				return streaming, err
 			}
-			x.watchLiveness()
 		case <-x.pingC:
-			if err := x.sink.ping(); err != nil {
+			if err := x.pingNow(); err != nil {
 				return streaming, err
 			}
-			x.watchLiveness()
 		case <-x.deltaC:
-			if err := x.sink.keepalive(); err != nil {
+			if err := x.keepaliveNow(); err != nil {
 				return streaming, err
 			}
-			x.watchLiveness()
 		}
 	}
 }
@@ -937,34 +1013,42 @@ func (s *jsonSink) fail(reply failureReply) {
 	writeReply(s.w, reply)
 }
 
-func bodyHash(body []byte) ([32]byte, bool, bool) {
-	dec := json.NewDecoder(bytes.NewReader(body))
-	if token, err := dec.Token(); err != nil || token != json.Delim('{') {
-		return [32]byte{}, false, false
+type parsedRequest struct {
+	Request
+	hash        [32]byte
+	streamFalse bool
+}
+
+func parseRequest(body []byte) (parsedRequest, bool) {
+	var p parsedRequest
+	members, err := parseJSONObject(body)
+	if err != nil {
+		return p, false
+	}
+	fields := map[string]any{
+		"model": &p.Model, "system": &p.System, "messages": &p.Messages, "tools": &p.Tools,
+		"tool_choice": &p.ToolChoice, "output_config": &p.OutputConfig, "stream": &p.Stream, "thread": &p.Thread,
 	}
 	h := sha256.New()
-	streamFalse := false
-	for dec.More() {
-		token, err := dec.Token()
-		key, isKey := token.(string)
-		var value json.RawMessage
-		if err != nil || !isKey || dec.Decode(&value) != nil {
-			return [32]byte{}, false, false
-		}
-		compact, ok := compactJSON(value)
+	streamed := false
+	for _, m := range members {
+		compact, ok := compactJSON(m.Value)
 		if !ok {
-			return [32]byte{}, false, false
+			return p, false
 		}
-		if key == "stream" {
-			streamFalse = string(compact) == "false"
+		if target, known := fields[m.Key]; known && json.Unmarshal(m.Value, target) != nil {
+			return p, false
+		}
+		if m.Key == "stream" {
+			streamed = true
 			continue
 		}
-		h.Write(encodeJSON(key))
+		h.Write(encodeJSON(m.Key))
 		h.Write([]byte{':'})
 		h.Write(compact)
 		h.Write([]byte{','})
 	}
-	var sum [32]byte
-	copy(sum[:], h.Sum(nil))
-	return sum, streamFalse, true
+	copy(p.hash[:], h.Sum(nil))
+	p.streamFalse = streamed && !p.Stream
+	return p, true
 }

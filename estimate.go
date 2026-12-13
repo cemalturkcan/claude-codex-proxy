@@ -11,6 +11,56 @@ import (
 	"strings"
 )
 
+func requestEstimate(req Request) int {
+	return estimateTokens(req, contentBytes(req))
+}
+
+func contentBytes(req Request) int {
+	size := 0
+	compacted := func(raw json.RawMessage) int {
+		c, _ := compactJSON(raw)
+		return len(c)
+	}
+	tool := func(t Tool) int { return len(t.Name) + len(t.Description) + compacted(t.Schema) }
+	for _, t := range req.Tools {
+		if usableTool(t) {
+			size += tool(t)
+		}
+	}
+	system, _ := blocks(req.System)
+	for _, b := range system {
+		size += len(b.Text)
+	}
+	var walk func(json.RawMessage)
+	walk = func(raw json.RawMessage) {
+		items, _ := blocks(raw)
+		for _, b := range items {
+			switch {
+			case b.Type == "text":
+				size += len(b.Text)
+			case b.Type == "thinking":
+				size += len(b.Thinking)
+			case b.Type == "tool_use", b.Type == "server_tool_use":
+				size += len(b.Name) + compacted(b.Input)
+			case b.Type == "tool_result":
+				walk(b.Content)
+			case b.Type == "document":
+				size += len(documentText(b))
+			case b.Type == "tool_reference":
+				size += len(b.ToolName)
+			case b.Type == "tool_addition":
+				size += tool(b.Tool)
+			case serverToolResult.MatchString(b.Type):
+				size += compacted(b.Content)
+			}
+		}
+	}
+	for _, m := range req.Messages {
+		walk(m.Content)
+	}
+	return size
+}
+
 func estimateTokens(req Request, size int) int {
 	media := 0
 	calls := map[string]block{}
@@ -20,17 +70,11 @@ func estimateTokens(req Request, size int) int {
 		for _, b := range items {
 			switch b.Type {
 			case "image":
-				data := b.Source.Data
-				size -= len(data)
-				cfg, _, err := image.DecodeConfig(base64.NewDecoder(base64.StdEncoding, strings.NewReader(data)))
+				cfg, _, err := image.DecodeConfig(base64.NewDecoder(base64.StdEncoding, strings.NewReader(b.Source.Data)))
 				if err == nil {
 					media += ((cfg.Width + 31) / 32) * ((cfg.Height + 31) / 32)
 				} else {
 					media += 1024
-				}
-			case "thinking":
-				if strings.HasPrefix(b.Signature, carrierPrefix) {
-					size -= len(b.Signature)
 				}
 			case "tool_use":
 				calls[b.ID] = b
