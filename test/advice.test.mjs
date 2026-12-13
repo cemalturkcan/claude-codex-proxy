@@ -23,7 +23,7 @@ function session(rows = []) {
 
 async function prompt(...rows) {
   let request
-  await consult(session(rows), event, ["astra"], async ($, alias, body) => {
+  await consult(session(rows), event, ["astra"], async (alias, body) => {
     request = body
     return "Advice"
   })
@@ -90,19 +90,19 @@ test("starts all selected advisors on one snapshot and returns their answers in 
   $.session.messages = async () => [user(text(`Snapshot ${++reads}`))]
   const signal = new AbortController().signal
   const seen = []
-  const answer = await consult($, event, ["opus", "astra"], async (host, alias, { messages }, cancellation) => {
-    seen.push([alias, messages, host === $, cancellation === signal])
+  const answer = await consult($, event, ["opus", "astra"], async (alias, { messages }, cancellation) => {
+    seen.push([alias, messages, cancellation === signal])
     if (alias === "opus") await Promise.resolve()
     seen.push(`${alias} done`)
     return `${alias} response`
   }, signal)
   const expected = [user(text("Snapshot 1"), text(event.question))]
-  assert.deepEqual(seen, [["opus", expected, true, true], ["astra", expected, true, true], "astra done", "opus done"])
+  assert.deepEqual(seen, [["opus", expected, true], ["astra", expected, true], "astra done", "opus done"])
   assert.equal(answer, "## Opus\nopus response\n\n## Astra\nastra response")
 })
 
 test("an advisor failure leaves the other answer available and identifies the failed advisor safely", async () => {
-  const answer = await consult(session(), event, ["fable", "opus"], async ($, alias) => {
+  const answer = await consult(session(), event, ["fable", "opus"], async (alias) => {
     if (alias === "fable") throw new Error("private error")
     return "Use Go."
   })

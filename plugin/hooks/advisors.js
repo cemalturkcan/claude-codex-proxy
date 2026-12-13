@@ -1,4 +1,4 @@
-const defaults = { opus: "astra", fable: "astra", astra: "opus" }
+const defaults = { opus: ["astra", "fable"], fable: ["astra", "opus"], astra: ["opus", "fable"] }
 const models = Object.keys(defaults)
 
 function alias(model) {
@@ -11,14 +11,14 @@ function alias(model) {
 export async function advisorsFor($, mainModel) {
   const main = alias(mainModel)
   if (!main) return []
-  return await $.store.get(`advisors.${main}`) ?? [defaults[main]]
+  return await $.store.get(`advisors.${main}`) ?? defaults[main]
 }
 
 function summary(main, advisors) {
   return `${main} → ${advisors.join(", ") || "off"}`
 }
 
-async function configure($, { args }) {
+export async function configure($, { args }) {
   const main = alias(await $.session.model())
   const switchModel = "Switch to opus, fable or astra to configure advisors."
   const input = args.trim().toLowerCase()
@@ -36,17 +36,4 @@ async function configure($, { args }) {
   if (new Set(advisors).size !== advisors.length) return { text: "An advisor cannot be listed twice." }
   await $.store.set(`advisors.${main}`, advisors)
   return { text: summary(main, advisors) }
-}
-
-export function registerAdvisors(on) {
-  on("session.start", async ($, e, next) => {
-    await $.command.register({
-      name: "advisors",
-      description: "Show advisors or change them for the current model.",
-      argumentHint: "[model ... | off]",
-      immediate: true
-    })
-    return next(e)
-  })
-  on("command.run", { command: "advisors" }, configure)
 }

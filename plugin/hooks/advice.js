@@ -61,7 +61,7 @@ export async function consult($, { model, agentId, question }, advisors, ask, si
   const answers = await Promise.all(advisors.map(async alias => {
     const heading = `## ${alias[0].toUpperCase()}${alias.slice(1)}`
     try {
-      const answer = await ask($, alias, request, signal)
+      const answer = await ask(alias, request, signal)
       return `${heading}\n${answer}`
     } catch {
       return `${heading}\nAdvisor request failed.`

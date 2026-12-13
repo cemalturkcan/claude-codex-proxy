@@ -1,30 +1,16 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { advisorsFor, registerAdvisors } from "../plugin/hooks/advisors.js"
+import { advisorsFor, configure } from "../plugin/hooks/advisors.js"
 
 function session(model, store = new Map()) {
-  const handlers = {}
-  registerAdvisors((event, match, handler) => {
-    if (!handler || match.command === "advisors") handlers[event] = handler ?? match
-  })
   const $ = { session: { model: async () => model }, store }
-  return {
-    $,
-    start: command => handlers["session.start"]({ command }, {}, e => e),
-    run: args => handlers["command.run"]($, { command: "advisors", args })
-  }
+  return { $, run: args => configure($, { command: "advisors", args }) }
 }
 
-test("registers /advisors when the session starts", async () => {
-  const commands = []
-  await session("opus").start({ register: async spec => commands.push(spec.name) })
-  assert.deepEqual(commands, ["advisors"])
-})
-
 for (const [model, advisors] of [
-  ["gpt-6.3-astra", ["opus"]],
-  ["claude-opus-5-5[1m]", ["astra"]],
-  ["claude-fable-5-2", ["astra"]],
+  ["gpt-6.3-astra", ["opus","fable"]],
+  ["claude-opus-5-5[1m]", ["astra","fable"]],
+  ["claude-fable-5-2", ["astra","opus"]],
   ["sonnet", []]
 ]) {
   test(`chooses default advisors for ${model}`, async () => {
@@ -36,7 +22,7 @@ test("shows all preferences and examples for the active model", async () => {
   const { run } = session("opus")
   await run("off")
   const { text } = await run("")
-  assert.match(text, /opus → off.*fable → astra.*astra → opus.*\/advisors astra fable.*\/advisors off/s)
+  assert.match(text, /opus → off.*fable → astra, opus.*astra → opus, fable.*\/advisors astra fable.*\/advisors off/s)
 })
 
 test("applies two advisors immediately in the requested order", async () => {
