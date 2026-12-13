@@ -336,3 +336,40 @@ func TestStreamHeldMessageIsSentAtCompletion(t *testing.T) {
 		t.Fatal(body)
 	}
 }
+
+func completedWithOutput(output string) string {
+	return `{"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[` + output + `],"usage":` + usage1000 + `}}`
+}
+
+func TestStreamReasoningOpenAtCompletionIsSignedWithItsCompletedItem(t *testing.T) {
+	item := reasoningItem("rs_1", "thought")
+	env, body := streamOf(t, reasoningAdded, summaryDone("rs_1", 0, "thought"), completedWithOutput(item))
+	wantEvents(t, body,
+		messageStart("msg_TEST2"),
+		thinkingStart(0), thinkingDeltaOut(0, "thought"), signatureOut(0, carrierSignature(env.account(), "gpt-6.3-astra", json.RawMessage(item))), blockStop(0),
+		messageDelta("end_turn", usage300), messageStop)
+}
+
+func TestStreamReasoningOpenAtCompletionWithoutItsItemClosesAsKeepalive(t *testing.T) {
+	_, body := streamOf(t, reasoningAdded, summaryDone("rs_1", 0, "thought"), completedEvent(""))
+	wantEvents(t, body,
+		messageStart("msg_TEST2"),
+		thinkingStart(0), thinkingDeltaOut(0, "thought"), signatureOut(0, keepaliveSignature), blockStop(0),
+		messageDelta("end_turn", usage300), messageStop)
+}
+
+func TestStreamReasoningOpenAtCompletionIsKeptForTheContinuation(t *testing.T) {
+	item := reasoningItem("rs_1", "thought")
+	env := newTestEnv(t,
+		sse(reasoningAdded, `{"type":"response.completed","response":{"id":"resp_1","status":"completed","end_turn":false,"output":[`+item+`],"usage":`+usage1000+`}}`),
+		sse(itemDone(0, backendMessage("msg_1", "done")), completedEvent("")))
+	env.post(t, "/v1/messages", plainRequest)
+	if input := string(env.codex.posts()[1].Body); !strings.Contains(input, `"encrypted_content":"enc-rs_1"`) {
+		t.Fatal(input)
+	}
+}
+
+func TestStreamMessageItemWithoutTextEmitsNoTextBlock(t *testing.T) {
+	_, body := streamOf(t, itemDone(0, `{"id":"msg_0","type":"message","role":"assistant","content":[]}`), completedEvent(""))
+	wantEvents(t, body, messageStart("msg_TEST2"), messageDelta("end_turn", usage300), messageStop)
+}

@@ -557,6 +557,7 @@ type backendUsage struct {
 
 type outputItem struct {
 	kind       string
+	id         string
 	identified bool
 	opened     bool
 	done       bool
@@ -582,6 +583,7 @@ type responseStream struct {
 	appended   []json.RawMessage
 	remembered *backendFailure
 	usage      *backendUsage
+	output     []json.RawMessage
 	outBytes   int
 	removed    map[string]int
 }
@@ -628,6 +630,9 @@ func (s *responseStream) item(ev backendEvent, id, kind string) *outputItem {
 	if it.kind == "" {
 		it.kind = kind
 	}
+	if it.id == "" {
+		it.id = id
+	}
 	return it
 }
 
@@ -651,11 +656,35 @@ func (s *responseStream) closeBlock() error {
 	it.opened, s.open = false, nil
 	if !it.done {
 		it.done = true
-		if it.kind == "message" && it.streamed.Len() > 0 {
+		switch {
+		case it.kind == "message" && it.streamed.Len() > 0:
 			s.appended = append(s.appended, inputItem(assistantTextItem(it.streamed.String(), phaseCommentary)))
+		case it.kind == "reasoning":
+			sig := keepaliveSignature
+			if item, ok := s.completedReasoning(it.id); ok {
+				sig = carrierSignature(s.account, s.model, item)
+				s.appended = append(s.appended, inputItem(item))
+			}
+			if err := s.sink.signature(sig); err != nil {
+				return err
+			}
 		}
 	}
 	return s.sink.close()
+}
+
+func (s *responseStream) completedReasoning(id string) (json.RawMessage, bool) {
+	if id == "" {
+		return nil, false
+	}
+	for _, raw := range s.output {
+		item, ok := decodeItem(raw)
+		fields, _ := exactObject(raw)
+		if encrypted, _ := fields.text("encrypted_content"); ok && item.Type == "reasoning" && item.ID == id && encrypted != "" {
+			return raw, true
+		}
+	}
+	return nil, false
 }
 
 func (s *responseStream) finishBlock() error {
@@ -839,6 +868,10 @@ func (s *responseStream) itemDone(ev backendEvent, data string) error {
 			}
 		}
 		if !it.opened {
+			if final.Len() == 0 {
+				it.done = true
+				return nil
+			}
 			if err := s.openBlock(it, "text"); err != nil {
 				return err
 			}
@@ -897,6 +930,9 @@ func (s *responseStream) completed(raw json.RawMessage) (streamState, error) {
 		return streaming, errBadCompletion
 	}
 	s.usage = response.Usage
+	if json.Unmarshal(fields["output"], &s.output) != nil {
+		s.output = nil
+	}
 	for _, t := range response.Transformations {
 		if t.Type == "reasoning" && t.Action == "removed" {
 			reason := t.Reason
