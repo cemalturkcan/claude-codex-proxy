@@ -51,7 +51,7 @@ func contentBytes(req Request) int {
 			case b.Type == "tool_addition":
 				size += tool(b.Tool)
 			case serverToolResult.MatchString(b.Type):
-				size += compacted(b.Content)
+				size += len(serverResultText(b))
 			}
 		}
 	}
@@ -63,10 +63,8 @@ func contentBytes(req Request) int {
 
 func estimateTokens(req Request, size int) int {
 	media := 0
-	var records []*mediaRecord
-	calls := map[string]block{}
-	var inspect func(json.RawMessage, block)
-	inspect = func(raw json.RawMessage, tool block) {
+	var inspect func(json.RawMessage)
+	inspect = func(raw json.RawMessage) {
 		items, _ := blocks(raw)
 		for _, b := range items {
 			switch b.Type {
@@ -77,26 +75,33 @@ func estimateTokens(req Request, size int) int {
 				} else {
 					media += 1024
 				}
-			case "tool_use":
-				calls[b.ID] = b
 			case "tool_result":
-				tool := calls[b.ToolID]
-				if b.IsError {
-					tool = block{}
-				}
-				inspect(b.Content, tool)
-				delete(calls, b.ToolID)
-			case "text":
-				for _, marker := range mediaAttachments(tool, b.Text) {
-					if record, err := loadMediaRecord(marker); err == nil {
-						records = append(records, record)
-					}
-				}
+				inspect(b.Content)
 			}
 		}
 	}
-	for _, m := range req.Messages {
-		inspect(m.Content, block{})
+	items := make([][]block, len(req.Messages))
+	for i, m := range req.Messages {
+		inspect(m.Content)
+		items[i], _ = blocks(m.Content)
+	}
+	var records []*mediaRecord
+	for _, pair := range planCalls(req.Messages, items).answered(len(req.Messages)) {
+		call, result := pair[0], pair[1]
+		if result.IsError {
+			continue
+		}
+		parts, _ := blocks(result.Content)
+		for _, part := range parts {
+			if part.Type != "text" {
+				continue
+			}
+			for _, marker := range mediaAttachments(call, part.Text) {
+				if record, err := loadMediaRecord(marker); err == nil {
+					records = append(records, record)
+				}
+			}
+		}
 	}
 	planned := make([][]float64, len(records))
 	for i, record := range records {

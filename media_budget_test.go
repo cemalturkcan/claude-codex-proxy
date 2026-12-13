@@ -249,3 +249,30 @@ func TestEstimateCountsOnlySentAudio(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestAllotmentKeepsASmallOlderRecordingAfterAnOversizedOne(t *testing.T) {
+	if kept := allotAudio([][]float64{{200}, {700}, {800}}); kept[0] != 1 {
+		t.Fatalf("kept %v", kept)
+	}
+}
+
+func TestEstimateCountsTheRecordingTheTranslatorSends(t *testing.T) {
+	mediaEnv(t)
+	q := listenRequest(t, mark(t, "listen", toneFixture(t, 700)), mark(t, "listen", toneFixture(t, 800)))
+	var calls, results []json.RawMessage
+	for _, i := range []int{0, 2} {
+		var one []json.RawMessage
+		json.Unmarshal(q.Messages[i].Content, &one)
+		calls = append(calls, one...)
+	}
+	for _, i := range []int{3, 1} {
+		var one []json.RawMessage
+		json.Unmarshal(q.Messages[i].Content, &one)
+		results = append(results, one...)
+	}
+	q.Messages = []Message{{"assistant", encodeJSON(calls)}, {"user", encodeJSON(results)}}
+	sent := sentSeconds(t, mediaInput(t, q))
+	if got, want := estimateTokens(q, 0), int(math.Ceil(sent*10)); math.Abs(float64(got-want)) > 10 {
+		t.Fatalf("sent %.1f s, estimated %d audio tokens", sent, got)
+	}
+}

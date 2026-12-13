@@ -181,9 +181,8 @@ type translator struct {
 	order     []string
 	announce  map[int][]string
 	announced map[string]bool
-	later     []string
-	results   map[string][]int
-	pending   []block
+	items     [][]block
+	plan      *callPlan
 	server    map[string]string
 }
 
@@ -215,10 +214,18 @@ func translate(ctx context.Context, req Request, account string, lite bool, expa
 
 func translateWith(ctx context.Context, req Request, account string, lite bool, expand mediaExpander, budget *audioBudget) (translation, error) {
 	t := &translator{ctx: ctx, model: req.Model, account: account, lite: lite, expand: expand, budget: budget, defs: map[string]json.RawMessage{},
-		announce: map[int][]string{}, announced: map[string]bool{}, results: map[string][]int{}, server: map[string]string{}}
+		announce: map[int][]string{}, announced: map[string]bool{}, server: map[string]string{}}
 	if err := t.options(req); err != nil {
 		return translation{}, err
 	}
+	for i, msg := range req.Messages {
+		items, err := blocks(msg.Content)
+		if err != nil {
+			return translation{}, invalidRequest("messages.%d.content is not valid", i)
+		}
+		t.items = append(t.items, items)
+	}
+	t.plan = planCalls(req.Messages, t.items)
 	if err := t.tools(req); err != nil {
 		return translation{}, err
 	}
@@ -226,15 +233,138 @@ func translateWith(ctx context.Context, req Request, account string, lite bool, 
 		return translation{}, err
 	}
 	for i, msg := range req.Messages {
-		if err := t.message(i, msg); err != nil {
+		if err := t.message(i, msg.Role); err != nil {
 			return translation{}, err
 		}
 	}
-	if _, _, err := t.answerCalls(len(req.Messages), nil); err != nil {
+	if err := t.closeGroups(len(req.Messages)); err != nil {
 		return translation{}, err
 	}
-	t.emitTools(t.later)
 	return t.out, nil
+}
+
+type callGroup struct {
+	calls   []block
+	results []*block
+	settled []bool
+	names   []string
+}
+
+type announceSlot struct {
+	group *callGroup
+	at    int
+}
+
+type callPlan struct {
+	created map[int]*callGroup
+	closing map[int][]*callGroup
+	refs    map[string]announceSlot
+}
+
+func planCalls(msgs []Message, items [][]block) *callPlan {
+	p := &callPlan{created: map[int]*callGroup{}, closing: map[int][]*callGroup{}, refs: map[string]announceSlot{}}
+	answers := map[string][]int{}
+	for i, msg := range msgs {
+		for _, b := range items[i] {
+			if msg.Role == "user" && b.Type == "tool_result" {
+				answers[b.ToolID] = append(answers[b.ToolID], i)
+			}
+		}
+	}
+	var open []*callGroup
+	matched := map[int]map[string]*callGroup{}
+	settle := func(at int, results map[string]block) {
+		var still []*callGroup
+		for _, g := range open {
+			done := true
+			for c, call := range g.calls {
+				if g.settled[c] {
+					continue
+				}
+				if result, ok := results[call.ID]; ok {
+					g.results[c], g.settled[c] = &result, true
+					matched[at][call.ID] = g
+				} else if !slices.ContainsFunc(answers[call.ID], func(i int) bool { return i > at }) {
+					g.settled[c] = true
+				}
+				done = done && g.settled[c]
+			}
+			if done {
+				p.closing[at] = append(p.closing[at], g)
+			} else {
+				still = append(still, g)
+			}
+		}
+		open = still
+	}
+	for i, msg := range msgs {
+		matched[i] = map[string]*callGroup{}
+		switch msg.Role {
+		case "assistant":
+			settle(i, nil)
+			var calls []block
+			for _, b := range items[i] {
+				if b.Type == "tool_use" {
+					calls = append(calls, b)
+				}
+			}
+			if len(calls) > 0 {
+				g := &callGroup{calls: calls, results: make([]*block, len(calls)), settled: make([]bool, len(calls))}
+				p.created[i] = g
+				open = append(open, g)
+			}
+		case "user":
+			results := map[string]block{}
+			for _, b := range items[i] {
+				if _, seen := results[b.ToolID]; b.Type == "tool_result" && !seen {
+					results[b.ToolID] = b
+				}
+			}
+			settle(i, results)
+		}
+		p.reference(i, items[i], matched[i])
+	}
+	settle(len(msgs), nil)
+	return p
+}
+
+func (p *callPlan) reference(at int, items []block, matched map[string]*callGroup) {
+	for _, b := range items {
+		var names []string
+		slot := announceSlot{at: at}
+		switch {
+		case b.Type == "tool_result":
+			parts, _ := blocks(b.Content)
+			for _, part := range parts {
+				if part.Type == "tool_reference" {
+					names = append(names, part.ToolName)
+				}
+			}
+			slot.group = matched[b.ToolID]
+		case b.Type == "tool_search_tool_result":
+			names = toolSearchNames(b.Content)
+			slot.group = p.created[at]
+		}
+		for _, name := range names {
+			if _, seen := p.refs[name]; !seen {
+				p.refs[name] = slot
+			}
+		}
+	}
+}
+
+func (p *callPlan) answered(messages int) [][2]block {
+	var pairs [][2]block
+	for at := 0; at <= messages; at++ {
+		for _, g := range p.closing[at] {
+			for c, call := range g.calls {
+				if result := g.results[c]; result != nil {
+					pairs = append(pairs, [2]block{call, *result})
+				}
+			}
+		}
+	}
+	return pairs
 }
 
 func (t *translator) options(req Request) error {
@@ -284,38 +414,19 @@ func (t *translator) define(tool Tool) error {
 
 func (t *translator) tools(req Request) error {
 	added := map[string]bool{}
-	references := map[string]int{}
 	for i, msg := range req.Messages {
-		items, err := blocks(msg.Content)
-		if err != nil {
-			return invalidRequest("messages.%d.content is not valid", i)
-		}
-		for _, b := range items {
-			switch {
-			case b.Type == "tool_addition" && msg.Role == "system":
+		for _, b := range t.items[i] {
+			if b.Type == "tool_addition" && msg.Role == "system" {
 				added[b.Tool.Name] = true
-			case b.Type == "tool_result":
-				if msg.Role == "user" {
-					t.results[b.ToolID] = append(t.results[b.ToolID], i)
-				}
-				parts, _ := blocks(b.Content)
-				for _, p := range parts {
-					if p.Type == "tool_reference" {
-						if _, ok := references[p.ToolName]; !ok {
-							references[p.ToolName] = i
-						}
-					}
-				}
-			case b.Type == "tool_search_tool_result":
-				for _, name := range toolSearchNames(b.Content) {
-					if _, ok := references[name]; !ok {
-						references[name] = i
-					}
-				}
 			}
 		}
 	}
+	deferred := map[string]bool{}
+	for _, tool := range req.Tools {
+		deferred[tool.Name] = deferred[tool.Name] || tool.DeferLoading
+	}
 	var head []string
+	placed := map[string]bool{}
 	for _, tool := range req.Tools {
 		if !usableTool(tool) || added[tool.Name] {
 			continue
@@ -323,15 +434,19 @@ func (t *translator) tools(req Request) error {
 		if err := t.define(tool); err != nil {
 			return err
 		}
-		if at, ok := references[tool.Name]; ok && tool.DeferLoading {
-			if !slices.Contains(t.announce[at], tool.Name) {
-				t.announce[at] = append(t.announce[at], tool.Name)
+		if placed[tool.Name] {
+			continue
+		}
+		placed[tool.Name] = true
+		if slot, ok := t.plan.refs[tool.Name]; ok && deferred[tool.Name] {
+			if slot.group != nil {
+				slot.group.names = append(slot.group.names, tool.Name)
+			} else {
+				t.announce[slot.at] = append(t.announce[slot.at], tool.Name)
 			}
 			continue
 		}
-		if !slices.Contains(head, tool.Name) {
-			head = append(head, tool.Name)
-		}
+		head = append(head, tool.Name)
 	}
 	for _, name := range head {
 		t.out.Tools = append(t.out.Tools, t.defs[name])
@@ -389,28 +504,21 @@ func (t *translator) system(raw json.RawMessage) error {
 	return nil
 }
 
-func (t *translator) message(index int, msg Message) error {
-	items, err := blocks(msg.Content)
-	if err != nil {
-		return invalidRequest("messages.%d.content is not valid", index)
-	}
-	switch msg.Role {
+func (t *translator) message(index int, role string) error {
+	items := t.items[index]
+	switch role {
 	case "system":
 		return t.systemMessage(items)
 	case "assistant":
-		if _, _, err := t.answerCalls(index, nil); err != nil {
+		if err := t.closeGroups(index); err != nil {
 			return err
 		}
 		t.assistant(items)
-		if len(t.pending) > 0 {
-			t.later = append(t.later, t.announce[index]...)
-		} else {
-			t.emitTools(t.announce[index])
-		}
+		t.emitTools(t.announce[index])
 	case "user":
 		return t.user(index, items)
 	default:
-		return invalidRequest("messages.%d.role %q is not supported", index, msg.Role)
+		return invalidRequest("messages.%d.role %q is not supported", index, role)
 	}
 	return nil
 }
@@ -477,7 +585,6 @@ func (t *translator) assistant(items []block) {
 			t.out.Dropped++
 		case b.Type == "tool_use":
 			t.emit(encodeJSON(functionCallItem{Type: "function_call", Name: b.Name, Arguments: string(toolArguments(b.Input)), CallID: b.ID}))
-			t.pending = append(t.pending, b)
 		case b.Type == "server_tool_use":
 			t.server[b.ID] = b.Name
 			t.emit(assistantTextItem("["+b.Name+" "+string(toolArguments(b.Input))+"]", phaseCommentary))
@@ -631,14 +738,10 @@ func documentText(b block) string {
 }
 
 func (t *translator) user(index int, items []block) error {
-	results := map[string]block{}
 	var parts []any
 	for _, b := range items {
 		switch b.Type {
 		case "tool_result":
-			if _, seen := results[b.ToolID]; !seen {
-				results[b.ToolID] = b
-			}
 		case "text":
 			parts = appendText(parts, b.Text)
 		case "image":
@@ -649,46 +752,36 @@ func (t *translator) user(index int, items []block) error {
 			parts = append(parts, textPart{"input_text", omitted(b.Type)})
 		}
 	}
-	media, answered, err := t.answerCalls(index, results)
-	if err != nil {
+	if err := t.closeGroups(index); err != nil {
 		return err
 	}
-	names := t.announce[index]
-	if answered && len(t.later) > 0 {
-		names = t.ordered(append(t.later, names...))
-		t.later = nil
-	}
-	t.emitTools(names)
-	if len(media) > 0 {
-		t.emit(encodeJSON(messageItem{Type: "message", Role: "user", Content: media}))
-	}
+	t.emitTools(t.announce[index])
 	if len(parts) > 0 {
 		t.emit(encodeJSON(messageItem{Type: "message", Role: "user", Content: parts}))
 	}
 	return nil
 }
 
-func (t *translator) answerCalls(index int, results map[string]block) ([]any, bool, error) {
-	var media []any
-	var kept []block
-	answered := false
-	for _, call := range t.pending {
-		var output any = "(interrupted before a result)"
-		if result, ok := results[call.ID]; ok {
-			out, attached, err := t.toolOutput(result, call)
-			if err != nil {
-				return nil, false, err
+func (t *translator) closeGroups(index int) error {
+	for _, g := range t.plan.closing[index] {
+		var media []any
+		for c, call := range g.calls {
+			var output any = "(interrupted before a result)"
+			if result := g.results[c]; result != nil {
+				out, attached, err := t.toolOutput(*result, call)
+				if err != nil {
+					return err
+				}
+				output, media = out, append(media, attached...)
 			}
-			output, media = out, append(media, attached...)
-		} else if slices.ContainsFunc(t.results[call.ID], func(at int) bool { return at > index }) {
-			kept = append(kept, call)
-			continue
+			t.emit(encodeJSON(functionOutputItem{Type: "function_call_output", CallID: call.ID, Output: output}))
 		}
-		answered = true
-		t.emit(encodeJSON(functionOutputItem{Type: "function_call_output", CallID: call.ID, Output: output}))
+		t.emitTools(t.ordered(g.names))
+		if len(media) > 0 {
+			t.emit(encodeJSON(messageItem{Type: "message", Role: "user", Content: media}))
+		}
 	}
-	t.pending = kept
-	return media, answered, nil
+	return nil
 }
 
 func (t *translator) ordered(names []string) []string {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"strings"
@@ -183,5 +184,108 @@ func TestContinuationItemsMatchTheTranslatorsItems(t *testing.T) {
 	json.Unmarshal(env.codex.posts()[1].Body, &sent)
 	if !bytes.Equal(sent.Input[len(sent.Input)-1], tr.Input[0]) {
 		t.Fatalf("continuation %s, replay %s", sent.Input[len(sent.Input)-1], tr.Input[0])
+	}
+}
+
+const splitResults = `[{"role":"assistant","content":[` + readUse + `,` + findUse + `]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"B","content":[{"type":"tool_reference","tool_name":"Late"}]}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"A","content":"done"}]}]`
+
+func callOrder(t *testing.T, tr translation) string {
+	t.Helper()
+	var order []string
+	for _, raw := range tr.Input {
+		var item functionOutputItem
+		json.Unmarshal(raw, &item)
+		if item.Type == "function_call_output" {
+			order = append(order, item.CallID)
+		}
+	}
+	return strings.Join(order, ",")
+}
+
+func TestSplitToolResultsAreSentInCallOrder(t *testing.T) {
+	tr, err := translateBody(t, `{"tools":[{"name":"Late","input_schema":{},"defer_loading":true}],"messages":`+splitResults+`}`, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := callOrder(t, tr); got != "A,B" {
+		t.Fatal(got)
+	}
+}
+
+func TestAnnouncementOfASplitGroupFollowsItsLastOutput(t *testing.T) {
+	tr, err := translateBody(t, `{"tools":[{"name":"Late","input_schema":{},"defer_loading":true}],"messages":`+splitResults+`}`, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := inputTypes(t, tr); got != "function_call,function_call,function_call_output,function_call_output,additional_tools" {
+		t.Fatal(got)
+	}
+}
+
+func TestAnnouncementOfAnInterruptedGroupFollowsItsOutput(t *testing.T) {
+	tr, err := translateBody(t, `{"tools":[{"name":"Late","defer_loading":true,"input_schema":{}}],"messages":[{"role":"assistant","content":[{"type":"tool_search_tool_result","content":{"tool_references":[{"type":"tool_reference","tool_name":"Late"}]}},`+readUse+`]},{"role":"assistant","content":"next"},{"role":"user","content":"go"}]}`, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := inputTypes(t, tr); got != "message,function_call,function_call_output,additional_tools,message,message" {
+		t.Fatal(got)
+	}
+}
+
+func TestMediaOfASplitGroupFollowsItsLastOutput(t *testing.T) {
+	marker := mediaPrefix + strings.Repeat("a", 32)
+	body := `{"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"A","name":"mcp__astra-media__listen","input":{}},{"type":"tool_use","id":"B","name":"mcp__astra-media__listen","input":{}}]},` +
+		`{"role":"user","content":[{"type":"tool_result","tool_use_id":"B","content":"` + marker + `"}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"A","content":"done"}]}]}`
+	var req Request
+	if err := json.Unmarshal([]byte(body), &req); err != nil {
+		t.Fatal(err)
+	}
+	req.Model = "gpt-6.3-astra"
+	tr, err := translate(t.Context(), req, testAccount, true, func(context.Context, string) ([]Object, error) {
+		return []Object{{"type": "text", "text": "media"}}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := inputTypes(t, tr); got != "function_call,function_call,function_call_output,function_call_output,message" {
+		t.Fatal(got)
+	}
+}
+
+func TestToolDefinedTwiceWithAndWithoutDeferLoadingIsAnnouncedOnce(t *testing.T) {
+	tr, err := translateBody(t, `{"tools":[{"name":"Find","input_schema":{}},{"name":"Find","defer_loading":true,"input_schema":{}}],"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"A","content":[{"type":"tool_reference","tool_name":"Find"}]}]}]}`, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(tr.Tools) + strings.Count(string(encodeJSON(tr.Input)), `"type":"additional_tools"`); n != 1 {
+		t.Fatalf("announced %d times", n)
+	}
+}
+
+func TestDeferredToolIsAnnouncedAtItsFirstReference(t *testing.T) {
+	ref := `{"role":"user","content":[{"type":"tool_result","tool_use_id":"x","content":[{"type":"tool_reference","tool_name":"Find"}]}]}`
+	tr, err := translateBody(t, `{"tools":[{"name":"Find","defer_loading":true,"input_schema":{}}],"messages":[`+ref+`,{"role":"user","content":"next"},`+ref+`]}`, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := inputTypes(t, tr); got != "additional_tools,message" {
+		t.Fatal(got)
+	}
+}
+
+func TestEstimateIgnoresProviderOnlyServerResultFields(t *testing.T) {
+	build := func(n int) Request {
+		p, _ := parseRequest([]byte(`{"model":"m","messages":[{"role":"assistant","content":[{"type":"advisor_tool_result","tool_use_id":"s","content":{"text":"advice","encrypted_content":"` + strings.Repeat("a", n) + `"}}]}]}`))
+		return p.Request
+	}
+	if a, b := requestEstimate(build(0)), requestEstimate(build(40000)); a != b {
+		t.Fatalf("estimated %d vs %d", a, b)
+	}
+}
+
+func TestEstimateCountsToolResultText(t *testing.T) {
+	p, _ := parseRequest([]byte(`{"messages":[{"role":"assistant","content":[` + readUse + `]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"A","content":"` + strings.Repeat("a", 400) + `"}]}]}`))
+	if got := requestEstimate(p.Request); got < 100 {
+		t.Fatalf("estimated %d", got)
 	}
 }
