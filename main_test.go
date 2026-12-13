@@ -204,3 +204,21 @@ func TestMCPCommandLeavesOldExpansions(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestListenMakesAnExistingOwnDirPrivate(t *testing.T) {
+	dir := filepath.Join(socketTestDir(t), "claude-codex-proxy")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := listenSocket(filepath.Join(dir, "gateway.sock"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if info, _ := os.Stat(dir); info.Mode().Perm() != 0o700 {
+		t.Fatal(info.Mode())
+	}
+}

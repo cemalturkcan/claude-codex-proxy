@@ -120,3 +120,16 @@ func decodeBody(t *testing.T, body string, target any) {
 		t.Fatalf("%v: %s", err, body)
 	}
 }
+
+func TestSlugMissingFromTheCachedListReadsTheListAgain(t *testing.T) {
+	env := newTestEnv(t, okText, okText)
+	env.post(t, "/v1/messages", plainRequest)
+	env.codex.mu.Lock()
+	env.codex.models = func(w http.ResponseWriter) {
+		w.Write([]byte(`{"models":[{"slug":"gpt-6.3-astra"},{"slug":"gpt-new"}]}`))
+	}
+	env.codex.mu.Unlock()
+	if w := env.post(t, "/v1/messages", `{"model":"gpt-new","messages":[{"role":"user","content":"hi"}]}`); w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+}

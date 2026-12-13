@@ -373,3 +373,46 @@ func TestStreamMessageItemWithoutTextEmitsNoTextBlock(t *testing.T) {
 	_, body := streamOf(t, itemDone(0, `{"id":"msg_0","type":"message","role":"assistant","content":[]}`), completedEvent(""))
 	wantEvents(t, body, messageStart("msg_TEST2"), messageDelta("end_turn", usage300), messageStop)
 }
+
+func TestStreamRepeatedMessageDoneSendsOneTextBlock(t *testing.T) {
+	_, body := streamOf(t, itemDone(0, backendMessage("msg_1", "hello")), itemDone(0, backendMessage("msg_1", "hello")), completedEvent(""))
+	wantEvents(t, body,
+		messageStart("msg_TEST2"),
+		textStart(0), textDeltaOut(0, "hello"), blockStop(0),
+		messageDelta("end_turn", usage300), messageStop)
+}
+
+func TestStreamRepeatedMessageAddedOpensOneTextBlock(t *testing.T) {
+	_, body := streamOf(t, messageAdded, messageAdded, textDelta(0, "msg_1", "hello"), itemDone(0, backendMessage("msg_1", "hello")), completedEvent(""))
+	wantEvents(t, body,
+		messageStart("msg_TEST2"),
+		textStart(0), textDeltaOut(0, "hello"), blockStop(0),
+		messageDelta("end_turn", usage300), messageStop)
+}
+
+func TestStreamCallIDRepeatedByAnotherItemSendsOneToolUse(t *testing.T) {
+	_, body := streamOf(t,
+		itemDone(0, callItem("call_1", "Read", `{}`)),
+		itemDone(1, `{"id":"fc_other","type":"function_call","status":"completed","arguments":"{}","call_id":"call_1","name":"Read"}`),
+		completedEvent(""))
+	if n := strings.Count(body, `"type":"tool_use"`); n != 1 {
+		t.Fatalf("%d tool_use blocks:\n%s", n, body)
+	}
+}
+
+func TestStreamEmptyAddedMessageStaysOutOfTheContinuation(t *testing.T) {
+	env := newTestEnv(t,
+		sse(messageAdded, itemDone(0, `{"id":"msg_1","type":"message","role":"assistant","content":[]}`), endTurnFalse(usage1000)),
+		okText)
+	env.post(t, "/v1/messages", plainRequest)
+	if input := string(env.codex.posts()[1].Body); strings.Contains(input, `"role":"assistant"`) {
+		t.Fatal(input)
+	}
+}
+
+func TestStreamUsageLimitInAFailedResponseIsNotTheAccountLimit(t *testing.T) {
+	env := newTestEnv(t, sse(`{"type":"response.failed","response":{"error":{"code":"usage_limit_reached"}}}`))
+	if got := env.post(t, "/v1/messages", plainNoStream); got.Header().Get("x-astra-limit-reset") != "" {
+		t.Fatal(got.Code, got.Body.String())
+	}
+}

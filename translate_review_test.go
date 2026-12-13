@@ -289,3 +289,25 @@ func TestEstimateCountsToolResultText(t *testing.T) {
 		t.Fatalf("estimated %d", got)
 	}
 }
+
+func TestCarrierWithACaseFoldedTypeKeyIsDropped(t *testing.T) {
+	sig := carrierSignature(testAccount, "gpt-6.3-astra", json.RawMessage(`{"Type":"reasoning","encrypted_content":"e"}`))
+	if got := inputOf(t, `[{"role":"assistant","content":[{"type":"thinking","thinking":"x","signature":"`+sig+`"}]}]`); got != "null" {
+		t.Fatal(got)
+	}
+}
+
+func TestCarrierWithARepeatedTypeKeyIsDropped(t *testing.T) {
+	sig := carrierSignature(testAccount, "gpt-6.3-astra", json.RawMessage(`{"type":"reasoning","type":"reasoning","encrypted_content":"e"}`))
+	if got := inputOf(t, `[{"role":"assistant","content":[{"type":"thinking","thinking":"x","signature":"`+sig+`"}]}]`); got != "null" {
+		t.Fatal(got)
+	}
+}
+
+func TestFirstToolResultForACallIsTheOutput(t *testing.T) {
+	got := inputOf(t, `[{"role":"assistant","content":[{"type":"tool_use","id":"A","name":"Read","input":{}}]},`+
+		`{"role":"user","content":[{"type":"tool_result","tool_use_id":"A","content":"first"},{"type":"tool_result","tool_use_id":"A","content":"second"}]}]`)
+	if !strings.Contains(got, `"output":"first"`) {
+		t.Fatal(got)
+	}
+}

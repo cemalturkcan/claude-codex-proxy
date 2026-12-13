@@ -348,3 +348,23 @@ func TestEstimateCountsNoAudioPastTheSound(t *testing.T) {
 		t.Fatalf("estimated %d, frames alone %d", got, mediaTokens(record, nil))
 	}
 }
+
+func TestAllotmentKeepsOnlyTheLeadingSegmentsThatFit(t *testing.T) {
+	if got := allotAudio([][]float64{{1300, 100, 50}}); len(got) != 1 || got[0] != 1 {
+		t.Fatal(got)
+	}
+}
+
+func TestRecordingLongerThan1380SecondsDoesNotFit(t *testing.T) {
+	if got := allotAudio([][]float64{{1390}}); len(got) != 1 || got[0] != 0 {
+		t.Fatal(got)
+	}
+}
+
+func TestOmittedPartLosesItsLabel(t *testing.T) {
+	items := []Object{{"type": "text", "text": "Audio part 1/2"}, {"type": "audio", "start": 0.0}, {"type": "text", "text": "Audio part 2/2"}, {"type": "audio", "start": 600.0}}
+	out, _ := omitAudio(items, 1)
+	if labels := itemLabels(out); strings.Join(labels, "|") != "Audio part 1/2|"+audioOmitted {
+		t.Fatal(labels)
+	}
+}

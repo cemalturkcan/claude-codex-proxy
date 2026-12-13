@@ -521,3 +521,82 @@ func TestIntermediateAudioFilesArePrivate(t *testing.T) {
 		t.Fatal(modes)
 	}
 }
+
+func TestMediaDirectoryOpenToOthersIsRefused(t *testing.T) {
+	state, _, _ := mediaEnv(t)
+	dir := filepath.Join(state, "claude-codex-proxy", "media")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mediaRecordDir(); err == nil {
+		t.Fatal("a media directory readable by others was used")
+	}
+}
+
+func TestListenOnADirectoryAsksForARegularFile(t *testing.T) {
+	mediaEnv(t)
+	requireMedia(t)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "entry"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if text, _ := mediaRequest(t, "listen", dir); !strings.Contains(text, "regular media file") {
+		t.Fatal(text)
+	}
+}
+
+func TestListenRefusesAFormatOutsideTheWhitelist(t *testing.T) {
+	mediaEnv(t)
+	path := mediaFixture(t, "tone.aiff", "-f", "lavfi", "-i", "sine=duration=1")
+	if _, failed := mediaRequest(t, "listen", path); !failed {
+		t.Fatal("accepted an AIFF file")
+	}
+}
+
+func TestListenRefusesAVideoWithoutSound(t *testing.T) {
+	mediaEnv(t)
+	path := mediaFixture(t, "silent.mp4", "-f", "lavfi", "-i", "testsrc=duration=1:size=64x64:rate=5", "-pix_fmt", "yuv420p")
+	if _, failed := mediaRequest(t, "listen", path); !failed {
+		t.Fatal("listen accepted a video without sound")
+	}
+}
+
+func TestEncodedPartLongerThanTwentyMinutesIsRefused(t *testing.T) {
+	path := mediaFixture(t, "long.mp3", "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono", "-t", "1205", "-c:a", "libmp3lame", "-b:a", "8k")
+	if _, _, err := verifiedAudio(t.Context(), path); err == nil {
+		t.Fatal("accepted a part over the duration limit")
+	}
+}
+
+func TestEncodedPartOverFiftyMegabytesIsRefused(t *testing.T) {
+	path := mediaFixture(t, "big.wav", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", "280", "-c:a", "pcm_s16le")
+	if _, _, err := verifiedAudio(t.Context(), path); err == nil {
+		t.Fatal("accepted a part over the size limit")
+	}
+}
+
+func TestRecordForAnotherToolIsUnavailable(t *testing.T) {
+	mediaEnv(t)
+	marker := mark(t, "listen", toneFixture(t, 1))
+	dir, err := mediaRecordDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, strings.TrimPrefix(marker, mediaPrefix))
+	var record map[string]any
+	raw, _ := os.ReadFile(path)
+	if err := json.Unmarshal(raw, &record); err != nil {
+		t.Fatal(err)
+	}
+	record["tool"] = "speak"
+	raw, _ = json.Marshal(record)
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := expandMedia(t.Context(), marker); err != errMediaUnavailable {
+		t.Fatal(err)
+	}
+}

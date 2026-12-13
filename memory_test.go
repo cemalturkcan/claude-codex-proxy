@@ -307,3 +307,12 @@ func TestStreamNullDoesNotAllowDetaching(t *testing.T) {
 		t.Fatalf("parsed=%v streamFalse=%v", ok, parsed.streamFalse)
 	}
 }
+
+func TestDuplicateGetsItsRememberedFailureWhileTheAccountIsLimited(t *testing.T) {
+	env := newTestEnv(t, committedOverflow, usageLimit(3*time.Hour))
+	env.postLoop(t, engineStream)
+	env.post(t, "/v1/messages", plainRequest)
+	if got := env.postLoop(t, engineDuplicate); strings.TrimSpace(got.body) != overflowJSON {
+		t.Fatal(got.code, got.body)
+	}
+}
