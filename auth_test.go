@@ -2000,3 +2000,25 @@ func TestAuthFailedSyncLeavesTheFileUnchanged(t *testing.T) {
 		t.Fatal("auth.json replaced although the temp file was not synced")
 	}
 }
+
+func settledThenRejected(t *testing.T) error {
+	t.Helper()
+	tokens := newTokenServer(t, failWith(400, `{"error":"invalid_grant"}`))
+	f := newAuthFixture(t, newTestLogin(t).document(), tokens.URL)
+	pin, err := f.store.Pin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := f.store.load(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := rotated(t)
+	f.store.pending = (*pendingTokens)(nil).rotate(st, tokenResponse{AccessToken: next["access_token"], RefreshToken: next["refresh_token"]}, time.Now())
+	_, err = f.store.Unauthorized(context.Background(), pin, next["access_token"])
+	return err
+}
+
+func TestAuthRejectedRefreshAfterSettlingPendingTokensIsLoginExpired(t *testing.T) {
+	wantAPIError(t, settledThenRejected(t), 400, "invalid_request_error", loginExpiredMessage)
+}

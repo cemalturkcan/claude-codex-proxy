@@ -505,7 +505,7 @@ func (s *AuthStore) runRefresh(pin Identity, failed string) (Credentials, error)
 	}
 	response, failure := s.requestRefresh(view.refresh, reason)
 	if failure != nil {
-		return s.recover(pin, view.refresh, st.refresh, failure)
+		return s.recover(pin, view.refresh, base.refresh, failure)
 	}
 	next, _ := s.persist(base, carried.rotate(base, response, s.now()))
 	if next.identity != pin {
