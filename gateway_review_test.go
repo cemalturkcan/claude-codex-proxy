@@ -148,16 +148,12 @@ func TestFirstContentStartsThePingTimer(t *testing.T) {
 
 func TestContentPostponesThePing(t *testing.T) {
 	live := openLive(t, []string{messageAdded}, textDelta(0, "msg_1", "more"))
-	live.stream.events(t, 2)
+	live.waitForTextStart(t)
 	live.env.clock.advance(10 * time.Second)
 	close(live.release)
-	live.stream.events(t, 1)
-	deadline := time.Now().Add(3 * time.Second)
-	for !live.env.clock.armedAt(t, pingEvery).Equal(testNow.Add(10 * time.Second)) {
-		if time.Now().After(deadline) {
-			t.Fatal("ping timer not re-armed by the text delta")
-		}
-		time.Sleep(5 * time.Millisecond)
+	wantSequence(t, live.stream.events(t, 1), textDeltaOut(0, "more"))
+	if got := live.env.clock.armedGeneration(t, pingEvery, 2); !got.Equal(testNow.Add(10 * time.Second)) {
+		t.Fatalf("ping timer re-armed at %v", got)
 	}
 }
 

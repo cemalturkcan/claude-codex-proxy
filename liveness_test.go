@@ -167,7 +167,7 @@ func TestKeepaliveBlockClosesBeforeMessageDelta(t *testing.T) {
 func TestOpenTextBlockGetsEmptyTextDelta(t *testing.T) {
 	live := openLive(t, []string{messageAdded, textDelta(0, "msg_1", "partial")})
 	live.stream.events(t, 3)
-	live.env.clock.fireGeneration(t, deltaEvery, 2)
+	live.env.clock.fireGeneration(t, deltaEvery, 3)
 	wantSequence(t, live.stream.events(t, 1), textDeltaOut(0, ""))
 }
 
@@ -193,46 +193,47 @@ func TestPingEveryFifteenSecondsWithoutClientBytes(t *testing.T) {
 	wantSequence(t, live.stream.events(t, 2), `ping {"type":"ping"}`, `ping {"type":"ping"}`)
 }
 
+func (live *liveStream) waitForTextStart(t *testing.T) time.Time {
+	t.Helper()
+	wantSequence(t, live.stream.events(t, 2), messageStart("msg_TEST2"), textStart(0))
+	live.env.clock.armed(t, pingEvery)
+	return live.env.clock.armedGeneration(t, deltaEvery, 2)
+}
+
 func TestPingDoesNotPostponeTheContentDelta(t *testing.T) {
 	live := openLive(t, []string{messageAdded})
-	live.stream.events(t, 2)
-	armed := live.env.clock.armedAt(t, 60*time.Second)
-	live.env.clock.advance(15 * time.Second)
-	live.env.clock.fire(t, 15*time.Second)
-	live.stream.events(t, 1)
-	live.env.clock.armed(t, 15*time.Second)
-	if got := live.env.clock.armedAt(t, 60*time.Second); !got.Equal(armed) {
+	armed := live.waitForTextStart(t)
+	clock := live.env.clock
+	clock.advance(pingEvery)
+	clock.fire(t, pingEvery)
+	wantSequence(t, live.stream.events(t, 1), `ping {"type":"ping"}`)
+	clock.armed(t, pingEvery)
+	clock.advance(deltaEvery - pingEvery)
+	if got := clock.fireGeneration(t, deltaEvery, 2); !got.Equal(armed) {
 		t.Fatalf("content delta timer re-armed at %v, armed first at %v", got, armed)
 	}
+	wantSequence(t, live.stream.events(t, 1), textDeltaOut(0, ""))
 }
 
 func TestContentDeltaPostponesTheNextEmptyDelta(t *testing.T) {
 	live := openLive(t, []string{messageAdded}, textDelta(0, "msg_1", "more"))
-	live.stream.events(t, 2)
+	live.waitForTextStart(t)
 	live.env.clock.advance(30 * time.Second)
 	close(live.release)
-	live.stream.events(t, 1)
-	deadline := time.Now().Add(3 * time.Second)
-	for !live.env.clock.armedAt(t, 60*time.Second).Equal(testNow.Add(30 * time.Second)) {
-		if time.Now().After(deadline) {
-			t.Fatal("content delta timer not re-armed by the text delta")
-		}
-		time.Sleep(5 * time.Millisecond)
+	wantSequence(t, live.stream.events(t, 1), textDeltaOut(0, "more"))
+	if got := live.env.clock.armedGeneration(t, deltaEvery, 3); !got.Equal(testNow.Add(30 * time.Second)) {
+		t.Fatalf("content delta timer re-armed at %v", got)
 	}
 }
 
 func TestEmptyDeltaPostponesThePing(t *testing.T) {
 	live := openLive(t, []string{messageAdded})
-	live.stream.events(t, 2)
-	live.env.clock.advance(60 * time.Second)
+	live.waitForTextStart(t)
+	live.env.clock.advance(deltaEvery)
 	live.env.clock.fireGeneration(t, deltaEvery, 2)
-	live.stream.events(t, 1)
-	deadline := time.Now().Add(3 * time.Second)
-	for !live.env.clock.armedAt(t, 15*time.Second).Equal(testNow.Add(60 * time.Second)) {
-		if time.Now().After(deadline) {
-			t.Fatal("ping timer not re-armed by the empty delta")
-		}
-		time.Sleep(5 * time.Millisecond)
+	wantSequence(t, live.stream.events(t, 1), textDeltaOut(0, ""))
+	if got := live.env.clock.armedGeneration(t, pingEvery, 2); !got.Equal(testNow.Add(deltaEvery)) {
+		t.Fatalf("ping timer re-armed at %v", got)
 	}
 }
 

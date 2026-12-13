@@ -204,20 +204,40 @@ func (f *fakeClock) armed(t *testing.T, d time.Duration) {
 
 func (f *fakeClock) armedAt(t *testing.T, d time.Duration) time.Time {
 	t.Helper()
+	return f.armedGeneration(t, d, 1)
+}
+
+func (f *fakeClock) activeTimerLocked(d time.Duration, generation int) *fakeTimer {
+	var active *fakeTimer
+	for _, timer := range f.timers {
+		if timer.d != d {
+			continue
+		}
+		generation--
+		if !timer.stopped {
+			active = timer
+		}
+	}
+	if generation > 0 {
+		return nil
+	}
+	return active
+}
+
+func (f *fakeClock) armedGeneration(t *testing.T, d time.Duration, generation int) time.Time {
+	t.Helper()
 	deadline := time.After(5 * time.Second)
 	for {
 		f.mu.Lock()
-		for i := len(f.timers) - 1; i >= 0; i-- {
-			if timer := f.timers[i]; timer.d == d && !timer.stopped {
-				f.mu.Unlock()
-				return timer.at
-			}
-		}
+		timer := f.activeTimerLocked(d, generation)
 		f.mu.Unlock()
+		if timer != nil {
+			return timer.at
+		}
 		select {
 		case <-f.added:
 		case <-deadline:
-			t.Fatalf("no %v timer armed", d)
+			t.Fatalf("no %v timer armed at generation %d", d, generation)
 		}
 	}
 }
@@ -227,32 +247,23 @@ func (f *fakeClock) fire(t *testing.T, d time.Duration) {
 	f.fireGeneration(t, d, 1)
 }
 
-func (f *fakeClock) fireGeneration(t *testing.T, d time.Duration, generation int) {
+func (f *fakeClock) fireGeneration(t *testing.T, d time.Duration, generation int) time.Time {
 	t.Helper()
 	deadline := time.After(5 * time.Second)
 	for {
 		f.mu.Lock()
-		armed := 0
-		for _, timer := range f.timers {
-			if timer.d == d {
-				armed++
-			}
-		}
-		for i := len(f.timers) - 1; i >= 0 && armed >= generation; i-- {
-			timer := f.timers[i]
-			if timer.d == d && !timer.stopped {
-				timer.stopped = true
-				f.mu.Unlock()
-				timer.c <- time.Time{}
-				return
-			}
+		if timer := f.activeTimerLocked(d, generation); timer != nil {
+			timer.stopped = true
+			f.mu.Unlock()
+			timer.c <- time.Time{}
+			return timer.at
 		}
 		f.mu.Unlock()
 		select {
 		case <-f.added:
 		case <-deadline:
-			t.Errorf("no %v timer armed", d)
-			return
+			t.Errorf("no %v timer armed at generation %d", d, generation)
+			return time.Time{}
 		}
 	}
 }
