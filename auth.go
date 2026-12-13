@@ -52,6 +52,7 @@ var (
 	errAuthFileUnsafe     = &APIError{400, "invalid_request_error", "auth.json cannot be updated safely."}
 	errRefreshedElsewhere = &APIError{529, "overloaded_error", "ChatGPT login is being refreshed elsewhere."}
 	errAuthUnreadable     = &APIError{500, "api_error", "cannot read auth.json"}
+	syncFile              = (*os.File).Sync
 	jwtPattern            = regexp.MustCompile(`eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*`)
 	knownRefreshCodes     = map[string]bool{
 		codeRefreshReused: true, codeRefreshExpired: true, codeRefreshRevoked: true, codeInvalidGrant: true,
@@ -366,23 +367,27 @@ func parseAuth(data []byte) (*authState, error) {
 			return nil, errNotSignedIn
 		}
 	}
+	st.identify()
+	if strings.TrimSpace(st.identity.AccountID) == "" {
+		return nil, errNotSignedIn
+	}
+	if last, err := time.Parse(time.RFC3339Nano, doc.text("last_refresh")); err == nil {
+		st.lastRefresh = last
+	}
+	return st, nil
+}
+
+func (st *authState) identify() {
 	var claims idClaims
 	decodeJWT(st.idToken, &claims)
-	st.identity = Identity{AccountID: tokens.text("account_id"), UserID: claims.Auth.ChatGPTUserID, LoginOwner: tokens.text("login_owner_id")}
+	st.identity = Identity{AccountID: st.tokens.text("account_id"), UserID: claims.Auth.ChatGPTUserID, LoginOwner: st.tokens.text("login_owner_id")}
 	if st.identity.AccountID == "" {
 		st.identity.AccountID = claims.Auth.AccountID
 	}
 	if st.identity.UserID == "" {
 		st.identity.UserID = claims.Auth.UserID
 	}
-	if strings.TrimSpace(st.identity.AccountID) == "" {
-		return nil, errNotSignedIn
-	}
 	st.fedramp = claims.Auth.Fedramp
-	if last, err := time.Parse(time.RFC3339Nano, doc.text("last_refresh")); err == nil {
-		st.lastRefresh = last
-	}
-	return st, nil
 }
 
 func resolvedAuthMode(doc jsonObject) string {
@@ -470,6 +475,10 @@ func (s *AuthStore) runRefresh(pin Identity, failed string) (Credentials, error)
 		return Credentials{}, errAccountChanged
 	}
 	view, carried := s.settle(st)
+	base := st
+	if carried == nil {
+		base = view
+	}
 	if view.identity != pin {
 		return Credentials{}, errAccountChanged
 	}
@@ -487,7 +496,7 @@ func (s *AuthStore) runRefresh(pin Identity, failed string) (Credentials, error)
 	if failure != nil {
 		return s.recover(pin, view.refresh, st.refresh, failure)
 	}
-	next, _ := s.persist(st, carried.rotate(st, response, s.now()))
+	next, _ := s.persist(base, carried.rotate(base, response, s.now()))
 	if next.identity != pin {
 		return Credentials{}, errAccountChanged
 	}
@@ -584,7 +593,13 @@ func (s *AuthStore) requestRefresh(refreshToken, reason string) (tokenResponse, 
 		return tokenResponse{}, &refreshFailure{status: resp.StatusCode, code: code, err: refreshUnavailable(reduced)}
 	}
 	var answer tokenResponse
-	if json.Unmarshal(payload, &answer) != nil || (answer.IDToken == "" && answer.AccessToken == "" && answer.RefreshToken == "") || (answer.IDToken != "" && !decodeJWT(answer.IDToken, &map[string]any{})) {
+	err = json.Unmarshal(payload, &answer)
+	for _, field := range []*string{&answer.IDToken, &answer.AccessToken, &answer.RefreshToken} {
+		if strings.TrimSpace(*field) == "" {
+			*field = ""
+		}
+	}
+	if err != nil || (answer.IDToken == "" && answer.AccessToken == "" && answer.RefreshToken == "") || (answer.IDToken != "" && !decodeJWT(answer.IDToken, &map[string]any{})) {
 		s.logf("refresh failed: unusable token response")
 		return tokenResponse{}, &refreshFailure{err: refreshUnavailable("unusable token response")}
 	}
@@ -743,6 +758,7 @@ func (st *authState) with(p *pendingTokens) *authState {
 	}
 	if p.idToken != "" {
 		next.idToken = p.idToken
+		next.identify()
 	}
 	next.lastRefresh = p.at
 	return &next
@@ -850,7 +866,7 @@ func replaceFile(path string, data []byte) error {
 		tmp.Close()
 		return err
 	}
-	if err := tmp.Sync(); err != nil {
+	if err := syncFile(tmp); err != nil {
 		tmp.Close()
 		return err
 	}

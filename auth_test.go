@@ -1917,3 +1917,86 @@ func TestAuthSlowTokenEndpointIsAwaited(t *testing.T) {
 		t.Fatalf("slow refresh not awaited: %v", err)
 	}
 }
+
+func settledThenUnauthorized(t *testing.T) (*authFixture, Credentials, map[string]string) {
+	t.Helper()
+	first, second := rotated(t), rotated(t)
+	var n atomic.Int32
+	f, restore := pendingFixture(t, func(t *testing.T) *tokenServer {
+		return newTokenServer(t, func(w http.ResponseWriter, req tokenRequest) {
+			if n.Add(1) == 1 {
+				issue(t, first)(w, req)
+				return
+			}
+			issue(t, second)(w, req)
+		})
+	})
+	restore()
+	pin, err := f.store.Pin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := f.store.Unauthorized(context.Background(), pin, first["access_token"])
+	if err != nil || n.Load() != 2 {
+		t.Fatalf("refreshes = %d, err = %v", n.Load(), err)
+	}
+	return f, c, second
+}
+
+func TestAuthRefreshAfterSettlingPendingTokensPersistsTheNewRotation(t *testing.T) {
+	f, _, second := settledThenUnauthorized(t)
+	if !strings.Contains(readFile(t, f.path), second["refresh_token"]) {
+		t.Fatal("second rotation lost")
+	}
+}
+
+func TestAuthRefreshAfterSettlingPendingTokensReturnsTheNewAccessToken(t *testing.T) {
+	_, c, second := settledThenUnauthorized(t)
+	if c.AccessToken != second["access_token"] {
+		t.Fatal("rejected access token returned again")
+	}
+}
+
+func TestAuthPendingTokensOfAnotherUserAreAccountChanged(t *testing.T) {
+	l := expiringLogin(t)
+	other := l
+	other.UserID = "user-" + randomHex(t, 6)
+	next := rotated(t)
+	next["id_token"] = other.idToken(t)
+	f := newAuthFixture(t, l.document(), newTokenServer(t, issue(t, next)).URL)
+	readOnlyHome(t, f)
+	_, err := f.credentials(t)
+	wantAPIError(t, err, 400, "invalid_request_error", accountChangedMessage)
+}
+
+func TestAuthBlankTokenInRefreshResponseCountsAsAbsent(t *testing.T) {
+	l := expiringLogin(t)
+	next := rotated(t)
+	next["access_token"] = "   "
+	f := newAuthFixture(t, l.document(), newTokenServer(t, issue(t, next)).URL)
+	_, _ = f.credentials(t)
+	if _, err := f.store.Pin(); err != nil {
+		t.Fatalf("auth.json unreadable after the refresh: %v", err)
+	}
+}
+
+func TestAuthRefreshWindowIncludesExactly60Seconds(t *testing.T) {
+	server := newTokenServer(t, issue(t, rotated(t)))
+	f := windowFixture(t, 60*time.Second, server)
+	_, _ = f.credentials(t)
+	if server.count() != 1 {
+		t.Fatalf("token requests = %d, want 1", server.count())
+	}
+}
+
+func TestAuthFailedSyncLeavesTheFileUnchanged(t *testing.T) {
+	syncFile = func(*os.File) error { return errors.New("sync failed") }
+	t.Cleanup(func() { syncFile = (*os.File).Sync })
+	l := expiringLogin(t)
+	f := newAuthFixture(t, l.document(), newTokenServer(t, issue(t, rotated(t))).URL)
+	before := readFile(t, f.path)
+	_, _ = f.credentials(t)
+	if readFile(t, f.path) != before {
+		t.Fatal("auth.json replaced although the temp file was not synced")
+	}
+}
