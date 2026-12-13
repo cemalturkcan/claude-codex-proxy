@@ -408,3 +408,50 @@ test("a rejected store read after a reload still runs the step", async () => {
   h.$.store.get = rejected
   assert.deepEqual((await step(h)).models, [astra])
 })
+
+test("an idle submit that started no turn a minute ago does not mark a later notification as the user's", async t => {
+  const h = await hit()
+  await h.submit("advisors", { text: "/advisors" }, async e => ({ text: e.text }))
+  reset(t)
+  await h.start("notice", "A background task finished.")
+  assert.deepEqual((await step(h, { turnId: "notice" })).models, [opus])
+})
+
+test("a notification's own submit drops an idle submit that started no turn", async t => {
+  const h = await hit()
+  reset(t)
+  await h.submit("advisors", { text: "/advisors" }, async e => ({ text: e.text }))
+  await h.submit("notice", { origin: { kind: "task-notification" }, text: "A background task finished." })
+  assert.deepEqual((await step(h, { turnId: "notice" })).models, [opus])
+})
+
+test("a step that finished with a stop reason is not repeated on Opus after a limit header", async () => {
+  const h = engine()
+  const models = []
+  async function* next(e) {
+    models.push(e.model)
+    if (e.model === astra) await h.fetch(request(conversation), limited)
+    return success
+  }
+  next.signal = new AbortController().signal
+  const stream = h.hooks["turn.step"](h.$, event, next)
+  while (!(await stream.next()).done);
+  assert.deepEqual(models, [astra])
+})
+
+test("completing another turn keeps the running turn on Astra after a sibling's limit", async () => {
+  const h = engine()
+  await step(h)
+  await step(h, { agentId: "x", turnId: "x" }, { reply: limited })
+  await h.complete("earlier")
+  assert.deepEqual((await step(h, { index: 1 })).models, [astra])
+})
+
+test("a finished user turn's mark does not return a later turn with the same id to Astra", async t => {
+  const h = await hit()
+  reset(t)
+  await h.submit("reused")
+  await h.complete("reused")
+  await h.start("reused", "A background task finished.")
+  assert.deepEqual((await step(h, { turnId: "reused" })).models, [opus])
+})

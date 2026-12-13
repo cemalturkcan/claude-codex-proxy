@@ -41,6 +41,7 @@ const pendingSubmit = new Map()
 const userTurn = new Map()
 const turns = new Map()
 const onFallback = new Map()
+const idleSubmitLifetime = 60000
 
 export function reset() {
   account = undefined
@@ -136,9 +137,17 @@ export async function endSession($, session) {
 export function register(on) {
   on("prompt.submit", async ($, e, next) => {
     await status($)
-    if (e.isMeta || !["composer", "bridge", "sdk"].includes(e.origin.kind)) return next(e)
+    const idle = e.turnId === undefined
+    if (!["composer", "bridge", "sdk"].includes(e.origin.kind)) {
+      if (idle) {
+        const session = await $.session.id()
+        if (pendingSubmit.get(session)?.idle) pendingSubmit.delete(session)
+      }
+      return next(e)
+    }
+    if (e.isMeta) return next(e)
     const session = await $.session.id()
-    const pending = { text: e.text, idle: e.turnId === undefined }
+    const pending = { text: e.text, idle, at: Date.now() }
     pendingSubmit.set(session, pending)
     let result
     try {
@@ -154,7 +163,8 @@ export function register(on) {
     if (e.agentId === undefined) {
       const session = await $.session.id()
       const pending = pendingSubmit.get(session)
-      if (pending && (pending.idle || pending.text === e.text)) {
+      if (pending?.idle && Date.now() - pending.at > idleSubmitLifetime) pendingSubmit.delete(session)
+      else if (pending && (pending.idle || pending.text === e.text)) {
         userTurn.set(session, e.turnId)
         pendingSubmit.delete(session)
       }
