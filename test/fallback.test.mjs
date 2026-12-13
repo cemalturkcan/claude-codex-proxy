@@ -9,6 +9,11 @@ const answer = { kind: "text", text: "Done", index: 0 }
 const stop = { kind: "stop", stopReason: "end_turn", usage: null }
 const failure = { stopReason: null, answer: "", usage: null, toolUses: [] }
 const success = { ...failure, answer: answer.text, stopReason: stop.stopReason }
+const conversation = { model: astra, messages: [{ role: "user", content: "hello" }, { role: "assistant", content: [{ type: "thinking", thinking: "plan", signature: "astra1.x" }] }] }
+const unthought = { model: astra, messages: [{ role: "user", content: "hello" }, { role: "assistant", content: [{ type: "text", text: "plan" }] }] }
+const continued = { model: astra, messages: [{ role: "user", content: "next" }], thread: { type: "continue", previous_message_id: "m" } }
+const other = { model: astra, max_tokens: 1, messages: [{ role: "user", content: "summarize" }] }
+const rejected = async () => { throw new Error("locked") }
 
 async function step(h, fields = {}, options = {}) {
   const calls = []
@@ -19,8 +24,9 @@ async function step(h, fields = {}, options = {}) {
     if (e.model === astra) {
       yield* options.prefix ?? []
       if (options.during) await options.during()
-      if (options.reply) {
-        await h.fetch(request(undefined, undefined, e.agentId), options.reply)
+      const sent = options.requests ?? (options.reply ? [[conversation, options.reply]] : [])
+      for (const [body, reply] of sent) await h.fetch(request(body, undefined, e.agentId), reply)
+      if (sent.length) {
         if (options.abort) controller.abort()
         yield error
         return failure
@@ -111,7 +117,7 @@ test("a step already in flight still sends to the gateway after a sibling hits t
 test("a failed step releases its marker for the next side request", async () => {
   const h = engine()
   await assert.rejects(step(h, {}, { during: () => { throw new Error("cut") } }), /cut/)
-  await h.fetch(request(), limited)
+  await h.fetch(request(conversation), limited)
   assert.equal(JSON.parse(h.sends.at(-1).init.body).model, opus)
 })
 
@@ -247,4 +253,158 @@ test("a limit met by a side request is visible to the next turn", async () => {
   const h = engine()
   await h.fetch(request(), limited)
   assert.deepEqual((await step(h)).models, [opus])
+})
+
+test("a reloaded subagent stays on Opus in the middle of its tool loop after reset", async t => {
+  const h = engine()
+  await step(h, { agentId: "a" }, { reply: limited })
+  reset(t)
+  assert.deepEqual((await step(engine("session", h.store), { agentId: "a", index: 2 })).models, [opus])
+})
+
+test("returning to Astra removes the stored fallback", async t => {
+  const h = await hit()
+  reset(t)
+  await h.submit("next")
+  await step(h, { turnId: "next" })
+  assert.deepEqual([...h.store.keys()].filter(key => key.startsWith("onFallback/")), [])
+})
+
+test("a meta submit does not count as a user message", async t => {
+  const h = await hit()
+  reset(t)
+  await h.submit("meta", { isMeta: true })
+  assert.deepEqual((await step(h, { turnId: "meta" })).models, [opus])
+})
+
+test("a rejected store write keeps the limit in memory for a new subagent", async () => {
+  const h = engine()
+  h.$.store.set = rejected
+  await hit(h)
+  assert.deepEqual((await step(h, { agentId: "b", turnId: "b" })).models, [opus])
+})
+
+test("a rejected store write keeps the loop on Opus for a notification after reset", async t => {
+  const h = engine()
+  h.$.store.set = rejected
+  await hit(h)
+  reset(t)
+  await h.start("notice")
+  assert.deepEqual((await step(h, { turnId: "notice" })).models, [opus])
+})
+
+test("a queued submit refreshes the status line", async () => {
+  const h = await hit()
+  h.status.length = 0
+  await h.submit("queued", { turnId: "turn" }, async e => e)
+  assert.deepEqual(h.status, [`Astra limit: on Opus until ${time}`])
+})
+
+test("a sibling's limit does not change the model of a turn already on Astra", async () => {
+  const h = engine()
+  await step(h)
+  await step(h, { agentId: "x", turnId: "x" }, { reply: limited })
+  assert.deepEqual((await step(h, { index: 1 })).models, [astra])
+})
+
+test("a subagent's return to Astra is not announced", async t => {
+  const h = engine()
+  await step(h, { agentId: "a" }, { reply: limited })
+  reset(t)
+  await step(h, { agentId: "a", turnId: "next" })
+  assert.deepEqual(h.logs.filter(line => line === "Back on Astra."), [])
+})
+
+test("a stored limit without a known account is ignored", async () => {
+  const h = engine("session", new Map([["limitedUntil/undefined", until]]))
+  assert.deepEqual((await step(h)).models, [astra])
+})
+
+test("an idle submit that resolves before its turn starts returns to Astra", async t => {
+  const h = await hit()
+  reset(t)
+  await h.submitBeforeStart("next")
+  assert.deepEqual((await step(h, { turnId: "next" })).models, [astra])
+})
+
+test("a limit after content tells the person to send the message again", async () => {
+  const h = engine()
+  await step(h, {}, { prefix: [answer], reply: limited })
+  assert.deepEqual(h.logs, [`Astra usage limit reached. Using Opus until ${time}. Send your message again.`])
+})
+
+test("a rejected store read still puts a limited turn on Opus", async () => {
+  const h = await hit()
+  h.$.store.get = rejected
+  assert.deepEqual((await step(h, { turnId: "next" })).models, [opus])
+})
+
+test("a rejected store read still records a user message", async t => {
+  const h = await hit()
+  reset(t)
+  h.$.store.get = rejected
+  await h.submit("next")
+  assert.deepEqual((await step(h, { turnId: "next" })).models, [astra])
+})
+
+test("a side request during a main step cannot mark the step limited", async () => {
+  const h = engine()
+  const run = await step(h, {}, { during: () => h.fetch(request(other), limited), reply: response({}, 400) })
+  assert.deepEqual(run.models, [astra])
+})
+
+test("a side request during a main step that meets the limit goes to Opus", async () => {
+  const h = engine()
+  const ok = response({}, 201)
+  let result
+  await step(h, {}, { during: async () => { result = await h.fetch(request(other), e => e.init.socketPath ? limited : ok) }, reply: response({}, 400) })
+  assert.equal(result, ok)
+})
+
+test("the step's retry without thinking still marks the step limited", async () => {
+  const run = await step(engine(), {}, { requests: [[conversation, response({}, 400)], [unthought, limited]] })
+  assert.deepEqual(run.models, [astra, opus])
+})
+
+test("a thread continue before the full replay leaves the replay as the step's request", async () => {
+  const run = await step(engine(), {}, { requests: [[continued, response({}, 404)], [conversation, limited]] })
+  assert.deepEqual(run.models, [astra, opus])
+})
+
+test("an agent's stored fallback is removed when its run ends", async () => {
+  const h = engine()
+  await step(h, { agentId: "a" }, { reply: limited })
+  await h.complete("turn", "a")
+  assert.equal(h.store.has("onFallback/session/session/a"), false)
+})
+
+test("a session's stored fallback is removed when it ends", async () => {
+  const h = await hit()
+  await step(h, { agentId: "a" })
+  await h.end()
+  assert.deepEqual([...h.store.keys()].filter(key => key.startsWith("onFallback/")), [])
+})
+
+test("another session's stored fallback survives this session's end", async () => {
+  const h = engine("session", new Map([["onFallback/other/other", true]]))
+  await h.end()
+  assert.equal(h.store.get("onFallback/other/other"), true)
+})
+
+test("a rejected store listing does not stop the session end", async () => {
+  const h = await hit()
+  h.$.store.keys = rejected
+  assert.deepEqual(await h.end(), { sessionId: "session" })
+})
+
+test("another conversation after the step's request cannot mark the step limited", async () => {
+  const elsewhere = { model: astra, messages: [{ role: "user", content: "elsewhere" }] }
+  const run = await step(engine(), {}, { requests: [[conversation, response({}, 400)], [elsewhere, limited]] })
+  assert.deepEqual(run.models, [astra])
+})
+
+test("a rejected store read after a reload still runs the step", async () => {
+  const h = engine()
+  h.$.store.get = rejected
+  assert.deepEqual((await step(h)).models, [astra])
 })

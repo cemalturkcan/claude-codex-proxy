@@ -11,7 +11,11 @@ export function alias(model) {
 export async function advisorsFor($, mainModel) {
   const main = alias(mainModel)
   if (!main) return []
-  return await $.store.get(`advisors.${main}`) ?? defaults[main]
+  let saved
+  try {
+    saved = await $.store.get(`advisors.${main}`)
+  } catch {}
+  return saved ?? defaults[main]
 }
 
 function summary(main, advisors) {
@@ -34,6 +38,10 @@ export async function configure($, { args }) {
   if (advisors.includes(undefined)) return { text: "Unknown advisor. Use astra, opus, fable or off." }
   if (advisors.includes(main)) return { text: `${main} cannot advise itself.` }
   if (new Set(advisors).size !== advisors.length) return { text: "An advisor cannot be listed twice." }
-  await $.store.set(`advisors.${main}`, advisors)
+  try {
+    await $.store.set(`advisors.${main}`, advisors)
+  } catch {
+    return { text: "Advisors could not be saved." }
+  }
   return { text: summary(main, advisors) }
 }

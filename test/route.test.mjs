@@ -33,19 +33,46 @@ for (const [name, e, plugin] of [
 for (const [name, event, plugin, pass] of [
   ["plugin", request(), "plugin", true],
   ["Claude", request({ model: opus }), "engine", true],
+  ["Claude mentioning a carrier in text", request({ model: opus, messages: [{ role: "user", content: "astra1.payload" }] }), "engine", true],
   ["unknown", request({}), "engine"],
   ["non-head model", request({ messages, model: opus }), "engine"],
   ["Claude with carrier", request({ model: opus, messages }), "engine"],
   ["Astra", request(), "engine"]
 ]) {
-  test("catch gate: " + name, async () => {
+  test("catch gate before sending: " + name, async () => {
     const h = engine()
-    const result = await h.fetch(event, response(), plugin, h.errors["http.fetch"])
+    const result = await h.fail(event, response(), plugin)
     assert.deepEqual([result, h.sends], pass ? [response(), [event]] : [denied, []])
   })
 }
 
-for (const body of ['{"broken":"gpt-6.3-astra"', '{"model":"claude-opus-5-5","astra1."', { model: opus, messages: [null, assistant(carrier)] }]) {
+test("catch gate after sending keeps the answered reply without a failed deny", async () => {
+  const h = engine()
+  await h.failAfter(request(), response())
+  assert.deepEqual(h.failures, [])
+})
+
+test("catch gate after sending does not send again", async () => {
+  const h = engine()
+  await h.failAfter(request(), response())
+  assert.equal(h.sends.length, 1)
+})
+
+test("a hook failure after the gateway answered leaves the engine with that answer", async () => {
+  const h = engine()
+  h.$.ui.log = () => { throw new Error("log") }
+  const reply = response({ "x-astra-version": "other" })
+  assert.equal(await h.fetch(request(), reply), reply)
+})
+
+test("denies a non-string engine body without sending", async () => {
+  const h = engine()
+  const e = request()
+  e.init.body = new TextEncoder().encode(e.init.body)
+  assert.deepEqual([await h.fetch(e), h.sends], [denied, []])
+})
+
+for (const body of ['{"broken":"gpt-6.3-astra"', '{"model":"claude-opus-5-5","signature":"astra1."', { model: opus, messages: [null, assistant(carrier)] }]) {
   test("denies an unreadable request: " + JSON.stringify(body).slice(0, 45), async () => {
     const h = engine()
     assert.deepEqual([await h.fetch(request(body)), h.sends], [denied, []])
@@ -205,4 +232,84 @@ test("the model, not the original host, selects the route", async () => {
   const h = engine()
   await h.fetch({ ...request(), url: "https://example.invalid" + path })
   assert.equal(h.sends[0].url, local + path)
+})
+
+const padding = " \t\t \t  \t"
+
+for (const [name, content] of [
+  ["a carrier named in text", [{ type: "text", text: 'the carrier prefix is astra1. and "signature":"astra1.x"' }]],
+  ["a carrier-like tool input", [{ type: "tool_use", id: "t", name: "Write", input: { signature: "astra1.x", sig: "" } }]],
+  ["signed thinking only", [signed, text]]
+]) {
+  test("sends the original Claude bytes for " + name, async () => {
+    const h = engine()
+    const e = request(JSON.stringify({ model: opus, messages: [assistant(...content)] }) + padding)
+    await h.fetch(e)
+    assert.equal(h.sends[0], e)
+  })
+}
+
+for (const [name, block] of [["an empty signature", thinking("")], ["a missing signature", thinking()]]) {
+  test("removes a thinking block with " + name + " from a Claude request", async () => {
+    const h = engine()
+    await h.fetch(request({ model: opus, messages: [assistant(signed, block, text)] }))
+    assert.deepEqual(JSON.parse(h.sends[0].init.body).messages, [assistant(signed, text)])
+  })
+}
+
+test("a list lookup does not override a spawn record", async () => {
+  const h = engine()
+  await spawn(h, "a", false)
+  h.$.agent.list = async () => [{ id: "a", type: "fork", parentId: "p" }, { id: "p", type: "worker" }]
+  await keys(h, "unknown")
+  assert.deepEqual(await keys(h, "a"), ["session/a", "session/a"])
+})
+
+test("an unknown agent chain is looked up once per request", async () => {
+  const h = engine()
+  let lookups = 0
+  h.$.agent.list = async () => (lookups++, [{ id: "child", type: "fork", parentId: "parent" }])
+  await keys(h, "child")
+  assert.equal(lookups, 1)
+})
+
+test("a rejected store read still reroutes a side request", async () => {
+  const h = engine()
+  h.$.store.get = async () => { throw new Error("locked") }
+  await h.fetch(side)
+  assert.equal(h.sends[0].url, local + path)
+})
+
+test("a limit reply updates the status line at once", async () => {
+  const h = engine()
+  await h.fetch(request(), limited)
+  assert.equal(h.status.at(-1), `Astra limit: on Opus until ${new Date(Number(limited.value.headers["x-astra-limit-reset"]) * 1000).toTimeString().slice(0, 5)}`)
+})
+
+test("a zero limit reset is not a limit", async () => {
+  const h = engine()
+  const ok = response({}, 201)
+  const result = await h.fetch(side, e => e.init.socketPath ? response({ "x-astra-limit-reset": "0" }, 400) : ok)
+  assert.equal(result.value.status, 400)
+})
+
+test("a finished agent's spawn record is dropped", async () => {
+  const h = engine()
+  await spawn(h, "a", false)
+  await h.complete("turn", "a")
+  assert.deepEqual(await keys(h, "a"), ["session", "session/a"])
+})
+
+test("an ended session's spawn records are dropped", async () => {
+  const h = engine()
+  await spawn(h, "a", false)
+  await h.end()
+  assert.deepEqual(await keys(h, "a"), ["session", "session/a"])
+})
+
+test("passes an unreadable Claude body that only mentions astra1. in text", async () => {
+  const h = engine()
+  const e = request('{"model":"claude-opus-5-5","messages":"astra1. cut')
+  await h.fetch(e)
+  assert.equal(h.sends[0], e)
 })

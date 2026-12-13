@@ -105,7 +105,6 @@ test("curl uses the socket and per-call loop keys with a shared advisor cache", 
   const { $, calls } = gateway()
   await Promise.all([ask($, "astra", prompt, signal), ask($, "astra", prompt, signal)])
   const loops = calls.map(({ argv }) => {
-    assert.equal(argv[0], "/usr/bin/curl")
     assert.equal(argv[argv.indexOf("--unix-socket") + 1], "/gateway.sock")
     assert.equal(argv[argv.indexOf("--data-binary") + 1], "@-")
     assert.ok(argv.includes("http://astra.local/v1/messages"))
@@ -113,6 +112,19 @@ test("curl uses the socket and per-call loop keys with a shared advisor cache", 
     return argv.find(arg => arg.startsWith("x-astra-loop-key: session/advisor/"))
   })
   assert.ok(loops.every(Boolean) && loops[0] !== loops[1])
+})
+
+test("curl is resolved from PATH", async () => {
+  const { $, calls } = gateway()
+  await ask($, "astra", prompt, signal)
+  assert.equal(calls[0].argv[0], "curl")
+})
+
+test("curl gives up after twenty minutes", async () => {
+  const { $, calls } = gateway()
+  await ask($, "astra", prompt, signal)
+  const { argv } = calls[0]
+  assert.equal(argv[argv.indexOf("--max-time") + 1], "1200")
 })
 
 test("Astra reads a prompt over four MiB through stdin", async () => {

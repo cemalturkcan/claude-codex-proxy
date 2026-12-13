@@ -1,5 +1,5 @@
-import { register as registerFallback } from "./fallback.js"
-import { register as registerRoute } from "./route.js"
+import { register as registerFallback, finishTurn, endSession } from "./fallback.js"
+import { register as registerRoute, forgetAgent, forgetSession } from "./route.js"
 import { configure, advisorsFor } from "./advisors.js"
 import { consult } from "./advice.js"
 import { ask } from "./provider.js"
@@ -21,7 +21,18 @@ async function runAdvisor($, e, next) {
 }
 
 export function register(on) {
-  registerRoute(on, registerFallback(on))
+  registerFallback(on)
+  registerRoute(on)
+  on("turn.complete", async ($, e, next) => {
+    if (e.agentId !== undefined) forgetAgent(e.agentId)
+    await finishTurn($, e)
+    return next(e)
+  })
+  on("session.end", async ($, e, next) => {
+    forgetSession(e.sessionId)
+    await endSession($, e.sessionId)
+    return next(e)
+  })
   on("prompt.compose", async ($, e, next) => {
     const prompt = await next(e)
     if (!e.tools.includes("REPL") || !(await advisorsFor($, e.model)).length) return prompt

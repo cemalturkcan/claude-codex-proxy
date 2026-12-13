@@ -1,0 +1,4 @@
+{
+  "modelPicker": { "options": [{ "model": "gpt-6.3-astra", "label": "GPT-6.3 Astra" }] },
+  "modelSettings": { "gpt-6.3-astra": { "effortLevel": "high" } }
+}

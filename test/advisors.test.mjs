@@ -68,3 +68,13 @@ test("asks to switch models before configuring unsupported models", async () => 
   const { run } = session("sonnet")
   assert.match((await run("astra")).text, /Switch to/)
 })
+
+test("a rejected store read falls back to the default advisors", async () => {
+  const { $ } = session("opus", { get: async () => { throw new Error("locked") } })
+  assert.deepEqual(await advisorsFor($, "opus"), ["astra", "fable"])
+})
+
+test("a rejected store write reports that nothing was saved", async () => {
+  const { run } = session("opus", { get: async () => undefined, set: async () => { throw new Error("locked") } })
+  assert.deepEqual(await run("fable"), { text: "Advisors could not be saved." })
+})

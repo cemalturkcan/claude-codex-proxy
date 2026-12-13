@@ -8,7 +8,7 @@ async function askAstra($, { system, messages }, signal) {
   if (!socket || signal.aborted) return
   const child = $.process.spawn({
     argv: [
-      "/usr/bin/curl", "-q", "-sS", "--noproxy", "*", "--fail-with-body", "--unix-socket", socket,
+      "curl", "-q", "-sS", "--noproxy", "*", "--fail-with-body", "--max-time", "1200", "--unix-socket", socket,
       "-H", "Content-Type: application/json", "-H", "x-astra-cache-key: " + key,
       "-H", "x-astra-loop-key: " + key + "/" + crypto.randomUUID(),
       "--data-binary", "@-", "http://astra.local/v1/messages"
