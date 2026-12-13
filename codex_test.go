@@ -32,10 +32,10 @@ func TestCodexFixture(t *testing.T) {
 	defer os.Exit(0)
 	args := os.Args[slices.Index(os.Args, "--")+1:]
 	if slices.Equal(args, []string{"mcp", "list", "--json"}) {
-		fmt.Print(`[{"name":"local-test","enabled":true}]`)
+		fmt.Print(`[{"name":"local-test","enabled":true},{"name":"disabled","enabled":false}]`)
 		return
 	}
-	if !slices.Equal(args[:2], []string{"app-server", "--stdio"}) || !slices.Contains(args, "mcp_servers.local-test.enabled=false") {
+	if slices.Contains(args, "mcp_servers.disabled.enabled=false") || !slices.Equal(args[:2], []string{"app-server", "--stdio"}) || !slices.Contains(args, "mcp_servers.local-test.enabled=false") {
 		return
 	}
 	decoder := json.NewDecoder(os.Stdin)

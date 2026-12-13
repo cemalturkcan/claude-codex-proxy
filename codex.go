@@ -28,12 +28,18 @@ func codexArgs(ctx context.Context, command codexCommand) ([]string, error) {
 	if err != nil {
 		return nil, codexFailure(ctx, "Cannot list Codex MCP servers")
 	}
-	var servers []struct{ Name string }
+	var servers []struct {
+		Name    string
+		Enabled bool
+	}
 	if json.Unmarshal(data, &servers) != nil {
 		return nil, codexFailure(ctx, "Invalid Codex MCP server list")
 	}
 	args := []string{"app-server", "--stdio", "--disable", "apps", "--disable", "plugins", "--disable", "hooks", "--disable", "shell_tool", "--disable", "multi_agent", "--disable", "multi_agent_v2", "-c", "web_search=disabled"}
 	for _, s := range servers {
+		if !s.Enabled {
+			continue
+		}
 		if s.Name == "" || strings.ContainsAny(s.Name, ".=\r\n") {
 			return nil, codexFailure(ctx, "Unsupported Codex MCP server name")
 		}
