@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+import { buildRequest } from "../plugin/hooks/request.js"
 import { register } from "../plugin/hooks/register.js"
 
 const model = "gpt-6.3-astra"
@@ -157,4 +158,94 @@ test("rejects tool arguments belonging to another block", async () => {
   const body = sse(start, tool, { ...input("{}"), index: 2 }, { type: "content_block_stop", index: 1 }, ...end("tool_use"))
   const { chunks } = await collect(run(session(() => response([body])), step, next))
   assert.deepEqual(chunks.map(chunk => chunk.kind), ["text", "stop"])
+})
+
+const httpLimit = 4 * 1024 * 1024
+
+async function sizedSession(bytes) {
+  const $ = session()
+  let content = "ş🍵"
+  $.session.messages = async () => [{ role: "user", content: [{ type: "text", text: content }] }]
+  const body = JSON.stringify({ ...await buildRequest($, step), stream: true })
+  content += "a".repeat(bytes - Buffer.byteLength(body))
+  return $
+}
+
+function child(parts, code = 0) {
+  async function* output() {
+    for (const part of parts) yield part
+  }
+  return Object.assign(output(), { result: Promise.resolve({ code, signal: null }) })
+}
+
+test("uses native HTTP up to and including four MiB of UTF-8 JSON", async () => {
+  const $ = await sizedSession(httpLimit)
+  let bytes
+  $.http.stream = (_, { body }) => {
+    bytes = Buffer.byteLength(body)
+    return response([sse(start, text("ok"), ...end("end_turn"))])
+  }
+  await collect(run($, step, next))
+  assert.equal(bytes, httpLimit)
+})
+
+test("sends one byte over the HTTP limit to the local gateway on stdin and reads only stdout", async () => {
+  const $ = await sizedSession(httpLimit + 1)
+  let command
+  const body = sse(start, text("ok"), ...end("end_turn"))
+  $.process = {
+    spawn(request) {
+      command = request
+      return child([
+        { stream: "stdout", text: body.slice(0, 27) },
+        { stream: "stderr", text: sse(text("private")) },
+        { stream: "stdout", text: body.slice(27) }
+      ])
+    }
+  }
+  const { result } = await collect(run($, step, next))
+  assert.equal(result.answer, "ok")
+  assert.deepEqual(command.argv, [
+    "/usr/bin/curl", "-q", "-sS", "-N", "--noproxy", "*", "--fail-with-body",
+    "-H", "Content-Type: application/json", "--data-binary", "@-", "http://127.0.0.1:18463/v1/messages"
+  ])
+  assert.equal(Buffer.byteLength(command.input), httpLimit + 1)
+  assert.equal(JSON.parse(command.input).stream, true)
+})
+
+test("rejects a tool response when curl exits unsuccessfully", async () => {
+  const $ = await sizedSession(httpLimit + 1)
+  const body = sse(start, text("partial"), tool, input("{}"), { type: "content_block_stop", index: 1 }, ...end("tool_use"))
+  $.process = { spawn: () => child([{ stream: "stdout", text: body }], 22) }
+  const { chunks, result } = await collect(run($, step, next))
+  assert.equal(result.answer, "partial\nAstra gateway request failed.")
+  assert.deepEqual(chunks.map(chunk => chunk.kind), ["text", "text", "stop"])
+})
+
+test("hides malformed output after a partial curl response", async () => {
+  const $ = await sizedSession(httpLimit + 1)
+  const body = sse(start, text("partial")) + "data: private\n\n"
+  $.process = { spawn: () => child([{ stream: "stdout", text: body }]) }
+  const { result } = await collect(run($, step, next))
+  assert.equal(result.answer, "partial\nAstra gateway request failed.")
+})
+
+test("closes the running child when the turn is cancelled", async () => {
+  const $ = await sizedSession(httpLimit + 1)
+  const controller = new AbortController()
+  let closed = false
+  async function* output() {
+    try {
+      yield { stream: "stdout", text: sse(start, text("partial")) }
+      controller.abort()
+      yield { stream: "stdout", text: sse(text("discarded")) }
+    } finally {
+      closed = true
+    }
+  }
+  $.process = { spawn: output }
+  const { result } = await collect(run($, step, { signal: controller.signal }))
+  assert.equal(closed, true)
+  assert.equal(result.stopReason, null)
+  assert.equal(result.answer, "partial")
 })

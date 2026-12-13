@@ -1,10 +1,32 @@
 import { buildRequest } from "./request.js"
 
 const astra = "gpt-6.3-astra"
+const gateway = "http://127.0.0.1:18463/v1/messages"
+const httpLimit = 4 * 1024 * 1024
+
+function openStream($, body, signal) {
+  if (body.length > httpLimit || new TextEncoder().encode(body).byteLength > httpLimit) {
+    return $.process.spawn({
+      argv: [
+        "/usr/bin/curl", "-q", "-sS", "-N", "--noproxy", "*", "--fail-with-body",
+        "-H", "Content-Type: application/json", "--data-binary", "@-", gateway
+      ],
+      input: body
+    })
+  }
+  return $.http.stream(gateway, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    redirect: "manual",
+    timeoutMs: 600_000,
+    body
+  }, { signal })
+}
 
 async function* events(stream) {
   let pending = ""
-  for await (const { text } of stream) {
+  for await (const { stream: pipe, text } of stream) {
+    if (pipe === "stderr") continue
     const lines = (pending + text).split("\n")
     pending = lines.pop()
     for (const line of lines) {
@@ -33,13 +55,8 @@ async function* streamAstra($, e, signal) {
   let call, stopReason, usage, complete
   try {
     const request = await buildRequest($, e)
-    const stream = $.http.stream("http://127.0.0.1:18463/v1/messages", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      redirect: "manual",
-      timeoutMs: 600_000,
-      body: JSON.stringify({ ...request, stream: true })
-    }, { signal })
+    if (signal.aborted) return yield* finish(e, "", null, null, [])
+    const stream = openStream($, JSON.stringify({ ...request, stream: true }), signal)
     for await (const { type, index, content_block, delta, usage: counts } of events(stream)) {
       if (signal.aborted || type === "error" || complete) return yield* failure(e, signal, answer)
       if (call && type.startsWith("content_block_") && call.index !== index) return yield* failure(e, signal, answer)
@@ -61,8 +78,12 @@ async function* streamAstra($, e, signal) {
         complete = true
       }
     }
-    const { ok, status } = await stream.result
-    if (!ok) return yield* failure(e, signal, answer, `Astra gateway returned HTTP ${status}.`)
+    const result = await stream.result
+    if ("code" in result) {
+      if (result.code !== 0) return yield* failure(e, signal, answer)
+    } else if (!result.ok) {
+      return yield* failure(e, signal, answer, `Astra gateway returned HTTP ${result.status}.`)
+    }
   } catch {
     return yield* failure(e, signal, answer)
   }
