@@ -474,19 +474,36 @@ type backendEvent struct {
 	Text         string
 	Delta        string
 	Item         json.RawMessage
-	Response     json.RawMessage
-	Error        json.RawMessage
 }
 
-func decodeEvent(data string) (backendEvent, bool) {
+var terminalTypes = []string{"response.completed", "response.failed", "response.incomplete", "error"}
+
+func terminalKind(members jsonObject) (string, bool) {
+	kind, terminal, types := "", false, 0
+	for _, m := range members {
+		if m.Key != "type" {
+			continue
+		}
+		types++
+		if t, ok := textOf(m.Value); ok && slices.Contains(terminalTypes, t) {
+			kind, terminal = t, true
+		}
+	}
+	if types > 1 {
+		kind = ""
+	}
+	return kind, terminal
+}
+
+func decodeEvent(members jsonObject) (backendEvent, bool) {
 	var ev backendEvent
-	fields, ok := exactObject([]byte(data))
-	if !ok || !fields.decode("type", &ev.Type) {
+	fields, _ := uniqueFields(members)
+	if !fields.decode("type", &ev.Type) {
 		return ev, false
 	}
-	ok = fields.decode("output_index", &ev.OutputIndex) && fields.decode("item_id", &ev.ItemID) &&
+	ok := fields.decode("output_index", &ev.OutputIndex) && fields.decode("item_id", &ev.ItemID) &&
 		fields.decode("summary_index", &ev.SummaryIndex) && fields.decode("text", &ev.Text) && fields.decode("delta", &ev.Delta)
-	ev.Item, ev.Response, ev.Error = fields["item"], fields["response"], fields["error"]
+	ev.Item = fields["item"]
 	return ev, ok
 }
 
@@ -513,7 +530,11 @@ func decodeItem(raw json.RawMessage) (backendItem, bool) {
 	}
 	switch item.Type {
 	case "function_call":
-		ok = fields.decode("call_id", &item.CallID) && fields.decode("name", &item.Name) && fields.decode("arguments", &item.Arguments)
+		var named, called, argued bool
+		item.CallID, called = fields.text("call_id")
+		item.Name, named = fields.text("name")
+		item.Arguments, argued = fields.text("arguments")
+		ok = called && named && argued && item.CallID != "" && item.Name != ""
 	case "message":
 		ok = fields.decode("content", &item.Content)
 	case "reasoning":
@@ -521,7 +542,8 @@ func decodeItem(raw json.RawMessage) (backendItem, bool) {
 	default:
 		return item, true
 	}
-	return item, ok && fields.decode("id", &item.ID)
+	identified := fields.decode("id", &item.ID)
+	return item, ok && identified
 }
 
 type backendUsage struct {
@@ -534,11 +556,12 @@ type backendUsage struct {
 }
 
 type outputItem struct {
-	kind     string
-	opened   bool
-	done     bool
-	streamed strings.Builder
-	sent     map[int]bool
+	kind       string
+	identified bool
+	opened     bool
+	done       bool
+	streamed   strings.Builder
+	sent       map[int]bool
 }
 
 type toolCall struct {
@@ -569,7 +592,7 @@ func newResponseStream(sink streamSink, account, model string) *responseStream {
 
 func (s *responseStream) item(ev backendEvent, id, kind string) *outputItem {
 	var it *outputItem
-	if s.anonymous != nil && s.anonymous.done {
+	if s.anonymous != nil && (s.anonymous.done || s.anonymous.identified) {
 		s.anonymous = nil
 	}
 	if ev.OutputIndex != nil {
@@ -589,6 +612,7 @@ func (s *responseStream) item(ev backendEvent, id, kind string) *outputItem {
 		it = &outputItem{kind: kind, sent: map[int]bool{}}
 	}
 	if identified {
+		it.identified = true
 		if s.anonymous == it {
 			s.anonymous = nil
 		}
@@ -598,7 +622,7 @@ func (s *responseStream) item(ev backendEvent, id, kind string) *outputItem {
 		if id != "" && s.byID[id] == nil {
 			s.byID[id] = it
 		}
-	} else if !it.done {
+	} else if !it.done && !it.identified {
 		s.anonymous = it
 	}
 	if it.kind == "" {
@@ -669,13 +693,14 @@ func (s *responseStream) hold(data string, it *outputItem) bool {
 }
 
 func (s *responseStream) handle(data string) (streamState, error) {
-	ev, ok := decodeEvent(data)
-	if ev.Type == "response.completed" {
-		if !ok {
-			return streaming, errBadCompletion
-		}
-		return s.completed(ev.Response)
+	members, err := parseJSONObject([]byte(data))
+	if err != nil {
+		return streaming, nil
 	}
+	if kind, terminal := terminalKind(members); terminal {
+		return s.terminal(kind, members)
+	}
+	ev, ok := decodeEvent(members)
 	if !ok {
 		return streaming, nil
 	}
@@ -721,40 +746,54 @@ func (s *responseStream) handle(data string) (streamState, error) {
 		return streaming, s.delta("text", ev.Delta)
 	case "response.output_item.done":
 		return streaming, s.itemDone(ev, data)
-	case "response.incomplete":
-		var response struct {
-			Details struct {
-				Reason string `json:"reason"`
-			} `json:"incomplete_details"`
+	}
+	return streaming, nil
+}
+
+var responseCritical = []string{"status", "incomplete_details", "error"}
+
+func (s *responseStream) terminal(kind string, members jsonObject) (streamState, error) {
+	fields, ok := uniqueFields(members, "type", "response", "error")
+	switch {
+	case kind == "response.completed" && (!ok || fields.holds("error")):
+		return streaming, errBadCompletion
+	case !ok:
+		return streaming, errBadTerminal
+	case kind == "response.completed":
+		return s.completed(fields["response"])
+	case kind == "error":
+		raw := fields["error"]
+		if _, object := exactObject(raw); fields.holds("error") && !object {
+			return streaming, errBadTerminal
 		}
-		json.Unmarshal(ev.Response, &response)
-		switch reason := response.Details.Reason; reason {
-		case "interrupted":
-			return streaming, errInterrupted
-		case "content_filter":
-			return streaming, declined(reason)
-		case "":
-			return streaming, unusable("incomplete")
-		default:
-			if !slices.Contains(knownIncomplete, reason) {
-				reason = "incomplete"
-			}
-			return streaming, unusable(reason)
-		}
-	case "response.failed":
-		var response struct {
-			Error json.RawMessage `json:"error"`
-		}
-		json.Unmarshal(ev.Response, &response)
-		return streaming, readWireError(fromFailed, response.Error)
-	case "error":
-		failure := readWireError(fromEvent, ev.Error)
+		failure := readWireError(fromEvent, raw)
 		if failure.has(terminalEventCodes...) != "" {
 			return streaming, failure
 		}
 		s.remembered = failure
+		return streaming, nil
 	}
-	return streaming, nil
+	response, ok := uniqueObject(fields["response"], responseCritical...)
+	if !ok {
+		return streaming, errBadTerminal
+	}
+	if kind == "response.failed" {
+		return streaming, readWireError(fromFailed, response["error"])
+	}
+	details, _ := exactObject(response["incomplete_details"])
+	switch reason, _ := details.text("reason"); reason {
+	case "interrupted":
+		return streaming, errInterrupted
+	case "content_filter":
+		return streaming, declined(reason)
+	case "":
+		return streaming, unusable("incomplete")
+	default:
+		if !slices.Contains(knownIncomplete, reason) {
+			reason = "incomplete"
+		}
+		return streaming, unusable(reason)
+	}
 }
 
 var knownIncomplete = []string{"max_output_tokens"}
@@ -848,9 +887,10 @@ func (s *responseStream) completed(raw json.RawMessage) (streamState, error) {
 			Reason string `json:"reason"`
 		}
 	}
-	fields, ok := exactObject(raw)
+	fields, ok := uniqueObject(raw, responseCritical...)
 	if !ok || !fields.decode("status", &response.Status) || !fields.decode("usage", &response.Usage) ||
-		!fields.decode("end_turn", &response.EndTurn) || !fields.decode("input_transformations", &response.Transformations) {
+		!fields.decode("end_turn", &response.EndTurn) || !fields.decode("input_transformations", &response.Transformations) ||
+		fields.holds("incomplete_details") || fields.holds("error") {
 		return streaming, errBadCompletion
 	}
 	if _, present := fields["status"]; present && response.Status != "completed" {

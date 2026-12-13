@@ -34,6 +34,7 @@ var (
 	errInterrupted      = &APIError{500, "api_error", "Astra stopped before finishing the response (interrupted)."}
 	errToolArguments    = &APIError{500, "api_error", "Astra returned invalid tool arguments."}
 	errBadCompletion    = &APIError{500, "api_error", "Astra returned a malformed response.completed event."}
+	errBadTerminal      = &APIError{500, "api_error", "Astra returned a malformed terminal event."}
 	errUnreadableItem   = &APIError{500, "api_error", "Astra returned an unreadable output item."}
 	errContradiction    = unusable("final text contradicts streamed text")
 	errContinuations    = unusable(fmt.Sprintf("more than %d continuations", maxContinuations))

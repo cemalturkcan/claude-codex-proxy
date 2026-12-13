@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -182,4 +183,156 @@ func TestStreamDeltaWithoutIdentityJoinsTheOpenMessage(t *testing.T) {
 		messageStart("msg_TEST2"),
 		textStart(0), textDeltaOut(0, "Hel"), textDeltaOut(0, "lo"), blockStop(0),
 		messageDelta("end_turn", usage300), messageStop)
+}
+
+func TestStreamUntaggedDeltaBetweenTwoMessagesKeepsBoth(t *testing.T) {
+	_, body := streamOf(t,
+		itemAdded(0, backendMessage("msg_a", "")),
+		`{"type":"response.output_text.delta","delta":"first"}`,
+		itemAdded(1, backendMessage("msg_b", "")),
+		itemDone(0, backendMessage("msg_a", "first")),
+		itemDone(1, backendMessage("msg_b", "second")),
+		completedEvent(""))
+	wantEvents(t, body,
+		messageStart("msg_TEST2"),
+		textStart(0), textDeltaOut(0, "first"), blockStop(0),
+		textStart(1), textDeltaOut(1, "second"), blockStop(1),
+		messageDelta("end_turn", usage300), messageStop)
+}
+
+func TestStreamTaggedDeltaIsNotJoinedToAnotherMessage(t *testing.T) {
+	_, body := streamOf(t,
+		itemAdded(0, backendMessage("msg_a", "")),
+		`{"type":"response.output_text.delta","delta":"first"}`,
+		textDelta(1, "msg_b", "second"),
+		itemDone(0, backendMessage("msg_a", "first")),
+		itemDone(1, backendMessage("msg_b", "second")),
+		completedEvent(""))
+	wantEvents(t, body,
+		messageStart("msg_TEST2"),
+		textStart(0), textDeltaOut(0, "first"), blockStop(0),
+		textStart(1), textDeltaOut(1, "second"), blockStop(1),
+		messageDelta("end_turn", usage300), messageStop)
+}
+
+const malformedTerminal = "Astra returned a malformed terminal event."
+
+func terminalAfterCall(t *testing.T, events ...string) *httptest.ResponseRecorder {
+	t.Helper()
+	env := newTestEnv(t, sse(append([]string{itemDone(0, callItem("call_1", "Read", `{}`))}, events...)...))
+	return env.post(t, "/v1/messages", plainNoStream)
+}
+
+func TestStreamCompletedWithRepeatedStatusIsMalformed(t *testing.T) {
+	w := terminalAfterCall(t, `{"type":"response.completed","response":{"status":"incomplete","status":"completed"}}`)
+	wantFailure(t, w, 500, "api_error", malformedCompletion)
+}
+
+func TestStreamCompletedWithRepeatedResponseIsMalformed(t *testing.T) {
+	w := terminalAfterCall(t, `{"type":"response.completed","response":{"status":"incomplete"},"response":{"status":"completed"}}`)
+	wantFailure(t, w, 500, "api_error", malformedCompletion)
+}
+
+func TestStreamCompletedWithRepeatedIncompleteDetailsIsMalformed(t *testing.T) {
+	w := terminalAfterCall(t, `{"type":"response.completed","response":{"status":"completed","incomplete_details":{"reason":"interrupted"},"incomplete_details":null}}`)
+	wantFailure(t, w, 500, "api_error", malformedCompletion)
+}
+
+func TestStreamCompletedWithRepeatedErrorIsMalformed(t *testing.T) {
+	w := terminalAfterCall(t, `{"type":"response.completed","error":{"code":"server_error"},"error":null,"response":{"status":"completed"}}`)
+	wantFailure(t, w, 500, "api_error", malformedCompletion)
+}
+
+func TestStreamRepeatedTerminalTypeIsMalformed(t *testing.T) {
+	w := terminalAfterCall(t, `{"type":"response.incomplete","type":"response.completed","response":{"status":"completed"}}`)
+	wantFailure(t, w, 500, "api_error", malformedTerminal)
+}
+
+func TestStreamCompletedWithIncompleteDetailsReleasesNoTool(t *testing.T) {
+	w := terminalAfterCall(t, `{"type":"response.completed","response":{"incomplete_details":{"reason":"interrupted"}}}`)
+	wantFailure(t, w, 500, "api_error", malformedCompletion)
+}
+
+func TestStreamCompletedWithResponseErrorReleasesNoTool(t *testing.T) {
+	w := terminalAfterCall(t, `{"type":"response.completed","response":{"status":"completed","error":{"code":"server_error"}}}`)
+	wantFailure(t, w, 500, "api_error", malformedCompletion)
+}
+
+func TestStreamCompletedWithNullDetailsAndErrorReleasesTheTool(t *testing.T) {
+	_, body := streamOf(t, itemDone(0, callItem("call_1", "Read", `{}`)),
+		`{"type":"response.completed","response":{"id":"r","status":"completed","error":null,"incomplete_details":null,"usage":`+usage1000+`}}`)
+	if n := strings.Count(body, `"type":"tool_use"`); n != 1 {
+		t.Fatalf("%d tool_use blocks", n)
+	}
+}
+
+func TestStreamFailedWithMistypedDeltaFieldIsStillAFailure(t *testing.T) {
+	w := terminalAfterCall(t, `{"type":"response.failed","delta":{},"response":{"error":{"code":"budget_reached"}}}`, completedEvent(""))
+	wantFailure(t, w, 400, "invalid_request_error", "ChatGPT quota exhausted (budget_reached).")
+}
+
+func TestStreamIncompleteWithMistypedTextFieldIsStillIncomplete(t *testing.T) {
+	w := terminalAfterCall(t, `{"type":"response.incomplete","text":{},"response":{"status":"incomplete"}}`, completedEvent(""))
+	wantFailure(t, w, 400, "invalid_request_error", "Astra returned an unusable response (incomplete).")
+}
+
+func TestStreamErrorEventWithMistypedDeltaFieldIsStillClassified(t *testing.T) {
+	w := terminalAfterCall(t, `{"type":"error","delta":{},"error":{"code":"budget_reached"}}`, completedEvent(""))
+	wantFailure(t, w, 400, "invalid_request_error", "ChatGPT quota exhausted (budget_reached).")
+}
+
+func TestStreamIncompleteWithUnreadableResponseIsMalformed(t *testing.T) {
+	w := terminalAfterCall(t, `{"type":"response.incomplete","response":5}`, completedEvent(""))
+	wantFailure(t, w, 500, "api_error", malformedTerminal)
+}
+
+func TestStreamFailedWithUnreadableResponseIsMalformed(t *testing.T) {
+	w := terminalAfterCall(t, `{"type":"response.failed","response":[]}`, completedEvent(""))
+	wantFailure(t, w, 500, "api_error", malformedTerminal)
+}
+
+func TestStreamErrorEventWithUnreadableErrorIsMalformed(t *testing.T) {
+	w := terminalAfterCall(t, `{"type":"error","error":"budget_reached"}`, completedEvent(""))
+	wantFailure(t, w, 500, "api_error", malformedTerminal)
+}
+
+func TestStreamFailedWithRepeatedErrorIsMalformed(t *testing.T) {
+	w := terminalAfterCall(t, `{"type":"response.failed","response":{"error":{"code":"server_error"},"error":{"code":"budget_reached"}}}`, completedEvent(""))
+	wantFailure(t, w, 500, "api_error", malformedTerminal)
+}
+
+const unreadableItem = "Astra returned an unreadable output item."
+
+func TestStreamFunctionCallWithNullArgumentsIsUnreadable(t *testing.T) {
+	w := terminalAfterCall(t, itemDone(1, `{"id":"fc_2","type":"function_call","call_id":"call_2","name":"Read","arguments":null}`), completedEvent(""))
+	wantFailure(t, w, 500, "api_error", unreadableItem)
+}
+
+func TestStreamFunctionCallWithoutArgumentsIsUnreadable(t *testing.T) {
+	w := terminalAfterCall(t, itemDone(1, `{"id":"fc_2","type":"function_call","call_id":"call_2","name":"Read"}`), completedEvent(""))
+	wantFailure(t, w, 500, "api_error", unreadableItem)
+}
+
+func TestStreamFunctionCallWithEmptyCallIDIsUnreadable(t *testing.T) {
+	w := terminalAfterCall(t, itemDone(1, `{"id":"fc_2","type":"function_call","call_id":"","name":"Read","arguments":"{}"}`), completedEvent(""))
+	wantFailure(t, w, 500, "api_error", unreadableItem)
+}
+
+func TestStreamFunctionCallWithNullNameIsUnreadable(t *testing.T) {
+	w := terminalAfterCall(t, itemDone(1, `{"id":"fc_2","type":"function_call","call_id":"call_2","name":null,"arguments":"{}"}`), completedEvent(""))
+	wantFailure(t, w, 500, "api_error", unreadableItem)
+}
+
+func TestStreamFunctionCallWithEmptyArgumentsSendsAnEmptyObject(t *testing.T) {
+	_, body := streamOf(t, itemDone(0, callItem("call_1", "Read", "")), completedEvent(""))
+	if !strings.Contains(body, `"partial_json":"{}"`) {
+		t.Fatal(body)
+	}
+}
+
+func TestStreamHeldMessageIsSentAtCompletion(t *testing.T) {
+	_, body := streamOf(t, reasoningAdded, itemDone(1, backendMessage("msg_1", "held")), completedEvent(""))
+	if !strings.Contains(body, textDeltaOut(1, "held")[len("content_block_delta "):]) {
+		t.Fatal(body)
+	}
 }
