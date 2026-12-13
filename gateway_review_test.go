@@ -384,19 +384,60 @@ func (w *gatedFlush) FlushError() error {
 	return w.err
 }
 
-func (e *testGatewayEnv) heldDelivery(t *testing.T, w *gatedFlush, body string, headers ...string) chan struct{} {
+type reservationWait struct {
+	context.Context
+	once    sync.Once
+	entered chan struct{}
+}
+
+func (c *reservationWait) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.entered) })
+	return c.Context.Done()
+}
+
+func (e *testGatewayEnv) competingDelivery(t *testing.T, flushErr error, body string, headers ...string) *httptest.ResponseRecorder {
 	t.Helper()
+	parsed, ok := parseRequest([]byte(body))
+	if !ok {
+		t.Fatal("invalid competing request")
+	}
+	r := loopRequest(body, headers...)
+	ids := requestIDsFor(r.Header.Get("x-astra-cache-key"), r.Header.Get("x-astra-loop-key"))
+	pin := Identity{e.login.AccountID, e.login.UserID, e.login.LoginOwner}
+	key := requestKey{pin, ids.Thread, parsed.hash}
+	first := newGatedFlush(flushErr)
 	done := make(chan struct{})
 	go func() {
-		e.gateway.ServeHTTP(w, loopRequest(body, headers...))
+		e.gateway.ServeHTTP(first, r)
 		close(done)
 	}()
 	select {
-	case <-w.started:
+	case <-first.started:
 	case <-time.After(3 * time.Second):
+		close(first.release)
 		t.Fatal("delivery did not reach its flush")
 	}
-	return done
+	ctx := &reservationWait{Context: context.Background(), entered: make(chan struct{})}
+	second := &pending{w: httptest.NewRecorder(), done: make(chan struct{})}
+	go func() {
+		defer close(second.done)
+		if r.Header.Get("x-astra-detach") == "1" {
+			x := &exchange{g: e.gateway, ctx: ctx, req: parsed.Request, pin: pin, account: pin.Hash(), ids: ids}
+			e.gateway.detached(second.w, x, key)
+		} else if !e.gateway.deliverRecalled(ctx, second.w, key) {
+			e.gateway.ServeHTTP(second.w, loopRequest(body, headers...))
+		}
+	}()
+	select {
+	case <-ctx.entered:
+	case <-second.done:
+		t.Error("second delivery bypassed the reservation")
+	case <-time.After(3 * time.Second):
+		t.Error("second delivery did not wait for the reservation")
+	}
+	close(first.release)
+	<-done
+	return second.finish(t)
 }
 
 var freshText = sse(itemDone(0, backendMessage("msg_1", "fresh")), completedEvent(""))
@@ -404,13 +445,7 @@ var freshText = sse(itemDone(0, backendMessage("msg_1", "fresh")), completedEven
 func TestRememberedFailureIsReservedByOneLaterRequest(t *testing.T) {
 	env := newTestEnv(t, committedOverflow, okText)
 	env.postLoop(t, engineStream)
-	first := newGatedFlush(nil)
-	done := env.heldDelivery(t, first, engineDuplicate)
-	second := env.start(engineDuplicate)
-	time.Sleep(100 * time.Millisecond)
-	close(first.release)
-	<-done
-	if w := second.finish(t); w.Code != 200 {
+	if w := env.competingDelivery(t, nil, engineDuplicate); w.Code != 200 {
 		t.Fatalf("second duplicate got %d", w.Code)
 	}
 }
@@ -418,13 +453,7 @@ func TestRememberedFailureIsReservedByOneLaterRequest(t *testing.T) {
 func TestRememberedFailureGoesToTheWaitingRequestWhenAFlushFails(t *testing.T) {
 	env := newTestEnv(t, committedOverflow)
 	env.postLoop(t, engineStream)
-	first := newGatedFlush(io.ErrClosedPipe)
-	done := env.heldDelivery(t, first, engineDuplicate)
-	second := env.start(engineDuplicate)
-	time.Sleep(100 * time.Millisecond)
-	close(first.release)
-	<-done
-	if w := second.finish(t); w.Code != 400 {
+	if w := env.competingDelivery(t, io.ErrClosedPipe, engineDuplicate); w.Code != 400 {
 		t.Fatalf("second duplicate got %d", w.Code)
 	}
 }
@@ -441,13 +470,7 @@ func TestRememberedFailureSurvivesAFailedFlush(t *testing.T) {
 func TestKeptDetachedResultIsReservedByOneLaterRequest(t *testing.T) {
 	env := newTestEnv(t, okText, freshText)
 	env.gateway.ServeHTTP(brokenWriter{httptest.NewRecorder()}, loopRequest(detachedBody, "x-astra-detach", "1"))
-	first := newGatedFlush(nil)
-	done := env.heldDelivery(t, first, detachedBody, "x-astra-detach", "1")
-	second := env.detach(detachedBody)
-	time.Sleep(100 * time.Millisecond)
-	close(first.release)
-	<-done
-	if body := second.finish(t).Body.String(); !strings.Contains(body, `"text":"fresh"`) {
+	if body := env.competingDelivery(t, nil, detachedBody, "x-astra-detach", "1").Body.String(); !strings.Contains(body, `"text":"fresh"`) {
 		t.Fatalf("second request got %s", body)
 	}
 }
