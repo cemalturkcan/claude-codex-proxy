@@ -263,9 +263,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (g *Gateway) messages(w http.ResponseWriter, r *http.Request, parsed parsedRequest, arrived time.Time, pin Identity, pinErr error) {
 	req := parsed.Request
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-	x := &exchange{g: g, ctx: ctx, cancel: cancel, req: req, pin: pin, account: pin.Hash(), ids: requestIDsFor(r.Header.Get("x-astra-cache-key"), r.Header.Get("x-astra-loop-key"))}
+	x := &exchange{g: g, ctx: r.Context(), req: req, pin: pin, account: pin.Hash(), ids: requestIDsFor(r.Header.Get("x-astra-cache-key"), r.Header.Get("x-astra-loop-key"))}
 	if req.Stream {
 		x.commitC, x.stopCommit = g.clock.After(max(commitAfter-g.clock.Now().Sub(arrived), 0))
 		defer x.stopCommit()
@@ -280,7 +278,7 @@ func (g *Gateway) messages(w http.ResponseWriter, r *http.Request, parsed parsed
 	g.expireRecalls()
 	g.mu.Unlock()
 	if err == nil {
-		if !req.Stream && g.deliverRecalled(ctx, w, key) {
+		if !req.Stream && g.deliverRecalled(x.ctx, w, key) {
 			return
 		}
 		if until, limited := g.limitedUntil(x.pin); limited {
@@ -291,6 +289,8 @@ func (g *Gateway) messages(w http.ResponseWriter, r *http.Request, parsed parsed
 			g.detached(w, x, key)
 			return
 		}
+		x.ctx, x.cancel = context.WithCancel(x.ctx)
+		defer x.cancel()
 		err = x.await(x.prepare)
 	}
 	if err == nil {

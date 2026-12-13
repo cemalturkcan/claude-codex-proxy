@@ -57,13 +57,13 @@ type pending struct {
 
 func (e *testGatewayEnv) start(body string, headers ...string) *pending {
 	ctx, cancel := context.WithCancel(context.Background())
-	r := httptest.NewRequest(http.MethodPost, "http://astra.local/v1/messages", strings.NewReader(body)).WithContext(ctx)
-	r.Header.Set("x-astra-cache-key", "sess")
-	r.Header.Set("x-astra-loop-key", loopKey)
-	for i := 0; i+1 < len(headers); i += 2 {
-		r.Header.Set(headers[i], headers[i+1])
-	}
-	p := &pending{w: httptest.NewRecorder(), cancel: cancel, done: make(chan struct{})}
+	p := e.serve(loopRequest(body, headers...).WithContext(ctx))
+	p.cancel = cancel
+	return p
+}
+
+func (e *testGatewayEnv) serve(r *http.Request) *pending {
+	p := &pending{w: httptest.NewRecorder(), done: make(chan struct{})}
 	go func() {
 		e.gateway.ServeHTTP(p.w, r)
 		close(p.done)
@@ -140,6 +140,7 @@ func TestDetachedResendAttachesToTheRunningCall(t *testing.T) {
 	second := env.waitingDelivery(t, detachedBody, "x-astra-detach", "1")
 	gate.open()
 	a, b := first.finish(t), second.finish(t)
+	servedSeparately(t, a, b)
 	if a.Code != 200 || b.Code != 200 || a.Body.String() != b.Body.String() || len(env.codex.posts()) != 1 {
 		t.Fatal(a.Code, b.Code, len(env.codex.posts()))
 	}

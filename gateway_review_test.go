@@ -397,25 +397,8 @@ func (c *reservationWait) Done() <-chan struct{} {
 
 func (e *testGatewayEnv) waitingDelivery(t *testing.T, body string, headers ...string) *pending {
 	t.Helper()
-	parsed, ok := parseRequest([]byte(body))
-	if !ok {
-		t.Fatal("invalid competing request")
-	}
-	r := loopRequest(body, headers...)
-	ids := requestIDsFor(r.Header.Get("x-astra-cache-key"), r.Header.Get("x-astra-loop-key"))
-	pin := Identity{e.login.AccountID, e.login.UserID, e.login.LoginOwner}
-	key := requestKey{pin, ids.Thread, parsed.hash}
 	ctx := &reservationWait{Context: context.Background(), entered: make(chan struct{})}
-	second := &pending{w: httptest.NewRecorder(), done: make(chan struct{})}
-	go func() {
-		defer close(second.done)
-		if r.Header.Get("x-astra-detach") == "1" {
-			x := &exchange{g: e.gateway, ctx: ctx, req: parsed.Request, pin: pin, account: pin.Hash(), ids: ids}
-			e.gateway.detached(second.w, x, key)
-		} else if !e.gateway.deliverRecalled(ctx, second.w, key) {
-			e.gateway.ServeHTTP(second.w, loopRequest(body, headers...))
-		}
-	}()
+	second := e.serve(loopRequest(body, headers...).WithContext(ctx))
 	select {
 	case <-ctx.entered:
 	case <-second.done:
@@ -443,7 +426,16 @@ func (e *testGatewayEnv) competingDelivery(t *testing.T, flushErr error, body st
 	second := e.waitingDelivery(t, body, headers...)
 	close(first.release)
 	<-done
-	return second.finish(t)
+	w := second.finish(t)
+	servedSeparately(t, first.ResponseRecorder, w)
+	return w
+}
+
+func servedSeparately(t *testing.T, a, b *httptest.ResponseRecorder) {
+	t.Helper()
+	if first, second := a.Header().Get("request-id"), b.Header().Get("request-id"); first == "" || second == "" || first == second {
+		t.Errorf("request ids %q and %q", first, second)
+	}
 }
 
 var freshText = sse(itemDone(0, backendMessage("msg_1", "fresh")), completedEvent(""))
