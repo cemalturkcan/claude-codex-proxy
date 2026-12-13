@@ -23,7 +23,7 @@ func translateBody(t *testing.T, raw string, lite bool) (translation, error) {
 	if req.Model == "" {
 		req.Model = "gpt-6.3-astra"
 	}
-	return translate(context.Background(), req, testAccount, lite, func(context.Context, string, string) ([]Object, error) { return nil, nil })
+	return translate(context.Background(), req, testAccount, lite, func(context.Context, string) ([]Object, error) { return nil, nil })
 }
 
 func inputOf(t *testing.T, messages string) string {
@@ -333,8 +333,8 @@ func TestClassicShapePutsLateToolsInTopLevelList(t *testing.T) {
 
 func TestMediaAttachmentFollowsToolOutputs(t *testing.T) {
 	var req Request
-	json.Unmarshal([]byte(`{"model":"gpt-6.3-astra","messages":[{"role":"assistant","content":[{"type":"tool_use","name":"mcp__astra-media__listen","id":"A","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"A","content":"astra-media:0123"},{"type":"text","text":"what is it"}]}]}`), &req)
-	tr, err := translate(context.Background(), req, testAccount, true, func(_ context.Context, name, marker string) ([]Object, error) {
+	json.Unmarshal([]byte(`{"model":"gpt-6.3-astra","messages":[{"role":"assistant","content":[{"type":"tool_use","name":"mcp__astra-media__listen","id":"A","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"A","content":"astra-media:00112233445566778899aabbccddeeff"},{"type":"text","text":"what is it"}]}]}`), &req)
+	tr, err := translate(context.Background(), req, testAccount, true, func(context.Context, string) ([]Object, error) {
 		return []Object{{"type": "audio", "url": "data:audio/mpeg;base64,AAAA"}}, nil
 	})
 	if err != nil {

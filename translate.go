@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-type mediaExpander func(context.Context, string, string) ([]Object, error)
+type mediaExpander func(context.Context, string) ([]Object, error)
 
 type block struct {
 	Tool      Tool            `json:"tool"`
@@ -166,7 +166,7 @@ func translate(ctx context.Context, req Request, account string, lite bool, expa
 		return translation{}, err
 	}
 	for i, msg := range req.Messages {
-		if err := t.message(i, msg, i == len(req.Messages)-1); err != nil {
+		if err := t.message(i, msg); err != nil {
 			return translation{}, err
 		}
 	}
@@ -286,7 +286,7 @@ func toolSearchNames(raw json.RawMessage) []string {
 }
 
 func (t *translator) emit(item json.RawMessage) {
-	t.out.Input = append(t.out.Input, item)
+	t.out.Input = append(t.out.Input, redactMedia(item))
 }
 
 func (t *translator) emitTools(names []string) {
@@ -323,7 +323,7 @@ func (t *translator) system(raw json.RawMessage) error {
 	return nil
 }
 
-func (t *translator) message(index int, msg Message, current bool) error {
+func (t *translator) message(index int, msg Message) error {
 	items, err := blocks(msg.Content)
 	if err != nil {
 		return invalidRequest("messages.%d.content is not valid", index)
@@ -336,7 +336,7 @@ func (t *translator) message(index int, msg Message, current bool) error {
 		t.assistant(items)
 		t.emitTools(t.announce[index])
 	case "user":
-		return t.user(index, items, current)
+		return t.user(index, items)
 	default:
 		return invalidRequest("messages.%d.role %q is not supported", index, msg.Role)
 	}
@@ -390,7 +390,7 @@ func (t *translator) assistant(items []block) {
 		case b.Type == "redacted_thinking":
 			t.out.Dropped++
 		case b.Type == "tool_use":
-			t.emit(encodeJSON(functionCallItem{Type: "function_call", Name: b.Name, Arguments: redactMedia(string(toolArguments(b.Input))), CallID: b.ID}))
+			t.emit(encodeJSON(functionCallItem{Type: "function_call", Name: b.Name, Arguments: string(toolArguments(b.Input)), CallID: b.ID}))
 			t.pending = append(t.pending, b)
 		case b.Type == "server_tool_use":
 			t.server[b.ID] = b.Name
@@ -529,7 +529,7 @@ func documentText(b block) string {
 	return "[document not available to Astra]"
 }
 
-func (t *translator) user(index int, items []block, current bool) error {
+func (t *translator) user(index int, items []block) error {
 	results := map[string]block{}
 	var parts []any
 	for _, b := range items {
@@ -539,7 +539,7 @@ func (t *translator) user(index int, items []block, current bool) error {
 				results[b.ToolID] = b
 			}
 		case "text":
-			parts = append(parts, textPart{"input_text", redactMedia(b.Text)})
+			parts = append(parts, textPart{"input_text", b.Text})
 		case "image":
 			parts = append(parts, imageInput(b))
 		case "document":
@@ -553,7 +553,7 @@ func (t *translator) user(index int, items []block, current bool) error {
 		if !ok {
 			return nil, nil, false, nil
 		}
-		output, media, err := t.toolOutput(result, call, current)
+		output, media, err := t.toolOutput(result, call)
 		return output, media, true, err
 	})
 	if err != nil {
@@ -596,7 +596,7 @@ func imageInput(b block) any {
 	return imagePart{"input_image", "data:" + b.Source.MediaType + ";base64," + b.Source.Data}
 }
 
-func (t *translator) toolOutput(b, call block, current bool) (any, []any, error) {
+func (t *translator) toolOutput(b, call block) (any, []any, error) {
 	items, err := blocks(b.Content)
 	if err != nil {
 		return nil, nil, invalidRequest("tool_result %s content is not valid", b.ToolID)
@@ -606,12 +606,12 @@ func (t *translator) toolOutput(b, call block, current bool) (any, []any, error)
 	for _, item := range items {
 		switch item.Type {
 		case "text":
-			text, attached, err := t.attachMedia(item.Text, b, call, current)
+			text, attached, err := t.attachMedia(item.Text, b, call)
 			if err != nil {
 				return nil, nil, err
 			}
 			media = append(media, attached...)
-			parts = append(parts, textPart{"input_text", redactMedia(text)})
+			parts = append(parts, textPart{"input_text", text})
 		case "image":
 			part := imageInput(item)
 			if _, ok := part.(imagePart); ok {
@@ -650,28 +650,22 @@ func (t *translator) toolOutput(b, call block, current bool) (any, []any, error)
 	return parts, media, nil
 }
 
-func (t *translator) attachMedia(text string, result, call block, current bool) (string, []any, error) {
+func (t *translator) attachMedia(text string, result, call block) (string, []any, error) {
 	if result.IsError || t.expand == nil {
 		return text, nil, nil
 	}
 	var media []any
-	for _, attachment := range mediaAttachments(call, text) {
-		var inputs []Object
-		err := attachment.err
-		if err == nil {
-			inputs, err = t.expand(t.ctx, attachment.name, attachment.marker)
+	for _, marker := range mediaAttachments(call, text) {
+		inputs, err := t.expand(t.ctx, marker)
+		if t.ctx.Err() != nil {
+			return "", nil, t.ctx.Err()
 		}
-		if err != nil {
-			if current {
-				return "", nil, &APIError{400, "invalid_request_error", "Media attachment unavailable: " + err.Error() + ". Run the media tool again."}
-			}
-			text = strings.ReplaceAll(text, attachment.marker, "Previous attachment unavailable.")
-			continue
-		}
-		if len(inputs) > 0 {
+		replacement := mediaUnavailable
+		if err == nil && len(inputs) > 0 {
 			media = append(media, mediaParts(inputs)...)
-			text = strings.ReplaceAll(text, attachment.marker, "Media attached below.")
+			replacement = "Media attached below."
 		}
+		text = strings.ReplaceAll(text, marker, replacement)
 	}
 	return text, media, nil
 }

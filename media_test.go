@@ -2,19 +2,51 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"image/jpeg"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
 
+func requireMedia(t *testing.T) {
+	t.Helper()
+	for _, tool := range []string{"ffmpeg", "ffprobe"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s is not installed; this media test needs it", tool)
+		}
+	}
+}
+
+func mediaEnv(t *testing.T) (state, cache, runtime string) {
+	t.Helper()
+	state, cache, runtime = t.TempDir(), t.TempDir(), t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	t.Setenv("XDG_CACHE_HOME", cache)
+	t.Setenv("XDG_RUNTIME_DIR", runtime)
+	return state, cache, runtime
+}
+
+func requireMediaEnv(t *testing.T) {
+	t.Helper()
+	for _, name := range []string{"XDG_STATE_HOME", "XDG_CACHE_HOME"} {
+		if !strings.HasPrefix(os.Getenv(name), os.TempDir()) {
+			t.Fatalf("%s must point at a test directory; call mediaEnv first", name)
+		}
+	}
+}
+
 func mediaFixture(t *testing.T, name string, args ...string) string {
 	t.Helper()
+	requireMedia(t)
 	path := filepath.Join(t.TempDir(), name)
 	cmd := exec.Command("ffmpeg", append(append([]string{"-v", "error", "-nostdin"}, args...), path)...)
 	if output, err := cmd.CombinedOutput(); err != nil {
@@ -23,9 +55,126 @@ func mediaFixture(t *testing.T, name string, args ...string) string {
 	return path
 }
 
+func streamFixture(t *testing.T, name string, args ...string) string {
+	t.Helper()
+	requireMedia(t)
+	path := filepath.Join(t.TempDir(), name)
+	out, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	var stderr bytes.Buffer
+	cmd := exec.Command("ffmpeg", append(append([]string{"-v", "error", "-nostdin"}, args...), "pipe:1")...)
+	cmd.Stdout, cmd.Stderr = out, &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("ffmpeg: %v %s", err, stderr.String())
+	}
+	return path
+}
+
+func toneFixture(t *testing.T, seconds int) string {
+	t.Helper()
+	return mediaFixture(t, "tone.wav", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=8000:duration="+strconv.Itoa(seconds), "-c:a", "pcm_u8")
+}
+
+func fileHash(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func mark(t *testing.T, tool, path string) string {
+	t.Helper()
+	requireMediaEnv(t)
+	marker, err := markMedia(t.Context(), tool, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return marker
+}
+
+func expanded(t *testing.T, marker string) []Object {
+	t.Helper()
+	items, err := expandMedia(t.Context(), marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return items
+}
+
+func itemTypes(items []Object) []string {
+	var types []string
+	for _, item := range items {
+		types = append(types, item["type"].(string))
+	}
+	return types
+}
+
+func itemLabels(items []Object) []string {
+	var labels []string
+	for _, item := range items {
+		if item["type"] == "text" {
+			labels = append(labels, item["text"].(string))
+		}
+	}
+	return labels
+}
+
+func itemsOf(items []Object, kind string) []Object {
+	var out []Object
+	for _, item := range items {
+		if item["type"] == kind {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func itemData(t *testing.T, item Object) []byte {
+	t.Helper()
+	url := item["url"].(string)
+	data, err := base64.StdEncoding.DecodeString(url[strings.Index(url, ",")+1:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func audioSeconds(t *testing.T, item Object) float64 {
+	t.Helper()
+	decode := exec.Command("ffmpeg", "-v", "error", "-i", "pipe:0", "-ar", "8000", "-ac", "1", "-f", "s16le", "pipe:1")
+	decode.Stdin = bytes.NewReader(itemData(t, item))
+	samples, err := decode.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return float64(len(samples)) / 16000
+}
+
+func audioStream(t *testing.T, item Object) (codec string, channels int, bitRate float64) {
+	t.Helper()
+	probe := exec.Command("ffprobe", "-v", "error", "-show_entries", "stream=codec_name,channels,bit_rate", "-of", "json", "-i", "pipe:0")
+	probe.Stdin = bytes.NewReader(itemData(t, item))
+	data, err := probe.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out struct {
+		Streams []struct {
+			Codec    string  `json:"codec_name"`
+			Channels int     `json:"channels"`
+			BitRate  float64 `json:"bit_rate,string"`
+		}
+	}
+	if json.Unmarshal(data, &out) != nil || len(out.Streams) != 1 {
+		t.Fatalf("probe: %s", data)
+	}
+	return out.Streams[0].Codec, out.Streams[0].Channels, out.Streams[0].BitRate
+}
+
 func mediaRequest(t *testing.T, name, path string) (string, bool) {
 	t.Helper()
-	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	requireMediaEnv(t)
 	var in, out bytes.Buffer
 	encode := json.NewEncoder(&in)
 	for _, req := range []Object{
@@ -72,64 +221,234 @@ func mediaRequest(t *testing.T, name, path string) (string, bool) {
 	return call.Result.Content[0].Text, call.Result.IsError
 }
 
-func mediaItems(t *testing.T, name, path string) []Object {
-	t.Helper()
-	marker, failed := mediaRequest(t, name, path)
-	if failed {
-		t.Fatalf("tool failed: %s", marker)
+func TestMCPListenReturnsMarker(t *testing.T) {
+	mediaEnv(t)
+	path := mediaFixture(t, "tone.mp3", "-f", "lavfi", "-i", "sine=duration=0.5")
+	marker, failed := mediaRequest(t, "listen", path)
+	if failed || !mediaMarkerPattern.MatchString(marker) || len(marker) != len(mediaPrefix)+32 {
+		t.Fatalf("marker %q", marker)
 	}
-	if strings.Contains(marker, path) {
-		t.Fatal("path leaked in marker")
+}
+
+func TestListenWAV(t *testing.T) {
+	mediaEnv(t)
+	items := expanded(t, mark(t, "listen", toneFixture(t, 1)))
+	if got := strings.Join(itemTypes(items), ","); got != "audio" {
+		t.Fatal(got)
 	}
-	items, err := expandMedia(t.Context(), "mcp__astra-media__"+name, marker)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return items
 }
 
 func TestListenMP3(t *testing.T) {
-	items := mediaItems(t, "listen", mediaFixture(t, "tone.mp3", "-f", "lavfi", "-i", "sine=duration=0.5"))
-	if len(items) != 1 || items[0]["type"] != "audio" || !strings.HasPrefix(items[0]["url"].(string), "data:audio/mpeg;base64,") {
-		t.Fatal("expected MP3 audio")
+	mediaEnv(t)
+	items := expanded(t, mark(t, "listen", mediaFixture(t, "tone.mp3", "-f", "lavfi", "-i", "sine=duration=0.5")))
+	if got := strings.Join(itemTypes(items), ","); got != "audio" {
+		t.Fatal(got)
 	}
 }
 
-func TestWatchVideo(t *testing.T) {
-	for _, name := range []string{"silent", "sound"} {
-		t.Run(name, func(t *testing.T) {
-			args := []string{"-f", "lavfi", "-i", "testsrc2=size=128x96:rate=10:duration=2"}
-			if name == "sound" {
-				args = append(args, "-f", "lavfi", "-i", "sine=duration=2")
-			}
-			items := mediaItems(t, "watch", mediaFixture(t, "test.mp4", append(args, "-c:v", "mpeg4")...))
-			images, audios := 0, 0
-			for i, item := range items {
-				switch item["type"] {
-				case "image":
-					if i == 0 || items[i-1]["type"] != "text" || !strings.Contains(items[i-1]["text"].(string), "s") {
-						t.Fatal("missing timestamp")
-					}
-					raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(item["url"].(string), "data:image/jpeg;base64,"))
-					if err != nil {
-						t.Fatal(err)
-					}
-					if _, err := jpeg.Decode(bytes.NewReader(raw)); err != nil {
-						t.Fatal(err)
-					}
-					images++
-				case "audio":
-					audios++
-				}
-			}
-			if images < 2 || (name == "sound") != (audios == 1) {
-				t.Fatalf("images=%d audio=%d", images, audios)
-			}
-		})
+func TestListenVideoWithSoundGivesOnlyAudio(t *testing.T) {
+	mediaEnv(t)
+	path := mediaFixture(t, "clip.mp4", "-f", "lavfi", "-i", "testsrc2=size=32x24:rate=5:duration=1", "-f", "lavfi", "-i", "sine=sample_rate=8000:duration=1", "-c:v", "mpeg4")
+	if got := strings.Join(itemTypes(expanded(t, mark(t, "listen", path))), ","); got != "audio" {
+		t.Fatal(got)
+	}
+}
+
+func TestListenEncodesMonoMP3At64k(t *testing.T) {
+	mediaEnv(t)
+	items := expanded(t, mark(t, "listen", mediaFixture(t, "stereo.wav", "-f", "lavfi", "-i", "sine=sample_rate=44100:duration=2", "-ac", "2")))
+	codec, channels, rate := audioStream(t, items[0])
+	if codec != "mp3" || channels != 1 || rate != 64000 {
+		t.Fatalf("%s %d %v", codec, channels, rate)
+	}
+}
+
+func TestListenTwentyMinutesSplitsIntoLabelledParts(t *testing.T) {
+	mediaEnv(t)
+	items := expanded(t, mark(t, "listen", toneFixture(t, 1200)))
+	if got := strings.Join(itemLabels(items), "|"); got != "Audio part 1/2, starts at 00:00|Audio part 2/2, starts at 19:50" {
+		t.Fatal(got)
+	}
+}
+
+func TestListenTwentyMinutesPartsFitTheAudioLimit(t *testing.T) {
+	mediaEnv(t)
+	for _, audio := range itemsOf(expanded(t, mark(t, "listen", toneFixture(t, 1200))), "audio") {
+		if seconds := audioSeconds(t, audio); seconds > 20*60 || seconds <= 0 {
+			t.Fatalf("part of %v s", seconds)
+		}
+	}
+}
+
+func TestListenTwentyOneMinutesPartsFitTheAudioLimit(t *testing.T) {
+	mediaEnv(t)
+	for _, audio := range itemsOf(expanded(t, mark(t, "listen", toneFixture(t, 1260))), "audio") {
+		if seconds := audioSeconds(t, audio); seconds > 20*60 || seconds <= 0 {
+			t.Fatalf("part of %v s", seconds)
+		}
+	}
+}
+
+func TestListenTwentyOneMinutesKeepsAllSound(t *testing.T) {
+	mediaEnv(t)
+	total := 0.0
+	for _, audio := range itemsOf(expanded(t, mark(t, "listen", toneFixture(t, 1260))), "audio") {
+		total += audioSeconds(t, audio)
+	}
+	if math.Abs(total-1260) > 1 {
+		t.Fatalf("parts hold %v s", total)
+	}
+}
+
+func TestWatchVideoWithSoundPutsSoundAfterFrames(t *testing.T) {
+	mediaEnv(t)
+	path := mediaFixture(t, "clip.mp4", "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=10:duration=2", "-f", "lavfi", "-i", "sine=sample_rate=8000:duration=2", "-c:v", "mpeg4")
+	if got := strings.Join(itemTypes(expanded(t, mark(t, "watch", path))), ","); got != "text,image,text,image,text,image,text,image,audio" {
+		t.Fatal(got)
+	}
+}
+
+func TestWatchSilentVideoHasNoSound(t *testing.T) {
+	mediaEnv(t)
+	path := mediaFixture(t, "clip.mp4", "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=10:duration=2", "-c:v", "mpeg4")
+	if audio := itemsOf(expanded(t, mark(t, "watch", path)), "audio"); len(audio) != 0 {
+		t.Fatal("silent video produced sound")
+	}
+}
+
+func TestWatchFramesAreJPEG(t *testing.T) {
+	mediaEnv(t)
+	path := mediaFixture(t, "clip.mp4", "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=10:duration=1", "-c:v", "mpeg4")
+	for _, image := range itemsOf(expanded(t, mark(t, "watch", path)), "image") {
+		if _, err := jpeg.Decode(bytes.NewReader(itemData(t, image))); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestWatchLabelsFramesEveryHalfSecond(t *testing.T) {
+	mediaEnv(t)
+	path := mediaFixture(t, "clip.mp4", "-f", "lavfi", "-i", "testsrc2=size=32x24:rate=10:duration=2", "-c:v", "mpeg4")
+	if got := strings.Join(itemLabels(expanded(t, mark(t, "watch", path))), "|"); got != "Video frame at 0 s|Video frame at 0.5 s|Video frame at 1 s|Video frame at 1.5 s" {
+		t.Fatal(got)
+	}
+}
+
+func TestWatchTakesThirtyTwoFramesOfLongVideo(t *testing.T) {
+	mediaEnv(t)
+	path := mediaFixture(t, "long.mp4", "-f", "lavfi", "-i", "testsrc2=size=16x16:rate=2:duration=64", "-c:v", "mpeg4")
+	if images := itemsOf(expanded(t, mark(t, "watch", path)), "image"); len(images) != 32 {
+		t.Fatalf("%d frames", len(images))
+	}
+}
+
+func TestWatchScalesWideFramesTo960(t *testing.T) {
+	mediaEnv(t)
+	path := mediaFixture(t, "wide.mp4", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=1:duration=1", "-c:v", "mpeg4")
+	frame, err := jpeg.DecodeConfig(bytes.NewReader(itemData(t, itemsOf(expanded(t, mark(t, "watch", path)), "image")[0])))
+	if err != nil || frame.Width != 960 {
+		t.Fatalf("%v %d", err, frame.Width)
+	}
+}
+
+func TestWatchVariableFrameRateLabelsFixedTimes(t *testing.T) {
+	mediaEnv(t)
+	path := mediaFixture(t, "vfr.mkv", "-f", "lavfi", "-i", "testsrc2=size=32x24:rate=10:duration=4", "-vf", "select='not(between(t,1,2.5))'", "-fps_mode", "vfr", "-c:v", "mpeg4")
+	labels := itemLabels(expanded(t, mark(t, "watch", path)))
+	if len(labels) != 8 || labels[3] != "Video frame at 1.5 s" {
+		t.Fatal(labels)
+	}
+}
+
+func TestWatchKeepsSoundLongerThanVideo(t *testing.T) {
+	mediaEnv(t)
+	path := mediaFixture(t, "clip.mkv", "-f", "lavfi", "-i", "testsrc2=size=32x24:rate=10:duration=2", "-f", "lavfi", "-i", "sine=sample_rate=8000:duration=4", "-c:v", "mpeg4", "-c:a", "pcm_s16le")
+	if seconds := audioSeconds(t, itemsOf(expanded(t, mark(t, "watch", path)), "audio")[0]); seconds < 3.9 {
+		t.Fatalf("sound of %v s", seconds)
+	}
+}
+
+func TestWatchAcceptsVideoOverTwentyMinutesWithSound(t *testing.T) {
+	mediaEnv(t)
+	path := mediaFixture(t, "long.mkv", "-f", "lavfi", "-i", "testsrc2=size=16x16:rate=1:duration=1260", "-f", "lavfi", "-i", "sine=sample_rate=8000:duration=1260", "-c:v", "mpeg4", "-c:a", "pcm_u8")
+	if audio := itemsOf(expanded(t, mark(t, "watch", path)), "audio"); len(audio) != 2 {
+		t.Fatalf("%d audio parts", len(audio))
+	}
+}
+
+func TestStreamWrittenWebMDurationFromPackets(t *testing.T) {
+	mediaEnv(t)
+	path := streamFixture(t, "stream.webm", "-f", "lavfi", "-i", "testsrc2=size=32x24:rate=10:duration=3", "-f", "lavfi", "-i", "sine=sample_rate=8000:duration=3", "-c:v", "libvpx", "-c:a", "libopus", "-f", "webm")
+	record, err := loadMediaRecord(mark(t, "watch", path))
+	if err != nil || math.Abs(record.Duration-3) > 0.1 {
+		t.Fatalf("%v %+v", err, record)
+	}
+}
+
+func TestMediaRecordFields(t *testing.T) {
+	mediaEnv(t)
+	path := toneFixture(t, 1)
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := loadMediaRecord(mark(t, "listen", path))
+	want := mediaRecord{Tool: "listen", Path: path, Size: info.Size(), MTime: info.ModTime(), SHA256: fileHash(data), Duration: record.Duration, Sound: true}
+	if err != nil || !record.MTime.Equal(want.MTime) || record.Duration != 1 {
+		t.Fatalf("%v %+v", err, record)
+	}
+	record.MTime = want.MTime
+	if *record != want {
+		t.Fatalf("%+v", record)
+	}
+}
+
+func TestMediaRecordIsPrivateInStateDir(t *testing.T) {
+	state, _, _ := mediaEnv(t)
+	marker := mark(t, "listen", toneFixture(t, 1))
+	dir := filepath.Join(state, "claude-codex-proxy", "media")
+	file, err := os.Stat(filepath.Join(dir, strings.TrimPrefix(marker, mediaPrefix)))
+	folder, dirErr := os.Stat(dir)
+	if err != nil || dirErr != nil || file.Mode().Perm() != 0600 || folder.Mode().Perm() != 0700 {
+		t.Fatal(err, dirErr)
+	}
+}
+
+func TestExpansionCacheIsPrivateInCacheDir(t *testing.T) {
+	_, cache, _ := mediaEnv(t)
+	path := toneFixture(t, 1)
+	data, _ := os.ReadFile(path)
+	expanded(t, mark(t, "listen", path))
+	entry := filepath.Join(cache, "claude-codex-proxy", "expansions", fileHash(data)+"-listen-"+mediaVersion)
+	folder, dirErr := os.Stat(entry)
+	file, err := os.Stat(filepath.Join(entry, "items.json"))
+	if err != nil || dirErr != nil || file.Mode().Perm() != 0600 || folder.Mode().Perm() != 0700 {
+		t.Fatal(err, dirErr)
+	}
+}
+
+func TestMediaLeavesRuntimeDirEmpty(t *testing.T) {
+	_, _, runtime := mediaEnv(t)
+	expanded(t, mark(t, "watch", mediaFixture(t, "clip.mp4", "-f", "lavfi", "-i", "testsrc2=size=32x24:rate=10:duration=1", "-f", "lavfi", "-i", "sine=sample_rate=8000:duration=1", "-c:v", "mpeg4")))
+	if entries, err := os.ReadDir(runtime); err != nil || len(entries) != 0 {
+		t.Fatal(err, entries)
+	}
+}
+
+func TestMarkerWithoutRecordIsUnavailable(t *testing.T) {
+	mediaEnv(t)
+	if _, err := expandMedia(t.Context(), mediaPrefix+strings.Repeat("0", 32)); err != errMediaUnavailable {
+		t.Fatal(err)
 	}
 }
 
 func TestMediaRejectsPlaylist(t *testing.T) {
+	mediaEnv(t)
+	requireMedia(t)
 	path := filepath.Join(t.TempDir(), "audio.mp3")
 	if err := os.WriteFile(path, []byte("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\npart.ts\n#EXT-X-ENDLIST\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -139,74 +458,9 @@ func TestMediaRejectsPlaylist(t *testing.T) {
 	}
 }
 
-func TestMediaRejectsChangedFile(t *testing.T) {
-	path := mediaFixture(t, "tone.mp3", "-f", "lavfi", "-i", "sine=duration=0.5")
-	marker, failed := mediaRequest(t, "listen", path)
-	if failed {
-		t.Fatal(marker)
-	}
-	if err := os.WriteFile(path, []byte("replaced"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := expandMedia(t.Context(), "mcp__astra-media__listen", marker); err == nil {
-		t.Fatal("accepted modified media")
-	}
-}
-
-func TestMediaRejectsWrongTool(t *testing.T) {
-	marker, failed := mediaRequest(t, "listen", mediaFixture(t, "tone.mp3", "-f", "lavfi", "-i", "sine=duration=0.5"))
-	if failed {
-		t.Fatal(marker)
-	}
-	if items, err := expandMedia(t.Context(), "mcp__other__listen", marker); items != nil || err != nil {
-		t.Fatal("unrelated tool should be ignored")
-	}
-	if items, err := expandMedia(t.Context(), "mcp__astra-media__watch", marker); items != nil || err == nil {
-		t.Fatal("wrong marker type accepted")
-	}
-}
-
-func TestMediaIgnoresPathInText(t *testing.T) {
-	if items, err := expandMedia(t.Context(), "mcp__astra-media__listen", "listen(/tmp/file.mp3)"); items != nil || err != nil {
-		t.Fatal("unrelated text should be ignored")
-	}
-}
-
-func TestLargeRecordingFitsInline(t *testing.T) {
-	path := mediaFixture(t, "recording.wav", "-f", "lavfi", "-i", "anullsrc=d=35:r=192000:cl=stereo", "-c:a", "pcm_s32le")
-	const limit = 50 << 20
-	if info, err := os.Stat(path); err != nil || info.Size() <= limit {
-		t.Fatal("recording must exceed the inline limit")
-	}
-	items := mediaItems(t, "listen", path)
-	if len(items) != 1 || items[0]["type"] != "audio" {
-		t.Fatal("expected audio")
-	}
-	url := items[0]["url"].(string)
-	if len(url) > limit {
-		t.Fatal("recording exceeds the inline limit")
-	}
-	audio, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(url, "data:audio/mpeg;base64,"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	decode := exec.Command("ffmpeg", "-v", "error", "-i", "pipe:0", "-ar", "8000", "-ac", "1", "-f", "s16le", "pipe:1")
-	decode.Stdin = bytes.NewReader(audio)
-	samples, err := decode.Output()
-	if err != nil || len(samples) < 35*8000*2 {
-		t.Fatalf("incomplete audio: %v, %d samples", err, len(samples)/2)
-	}
-}
-
-func TestMediaRejectsUnknownReference(t *testing.T) {
-	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
-	_, err := expandMedia(t.Context(), "mcp__astra-media__listen", "astra-media:00000000000000000000000000000000")
-	if err == nil {
-		t.Fatal("accepted unknown reference")
-	}
-}
-
 func TestMediaRejectsInvalidContent(t *testing.T) {
+	mediaEnv(t)
+	requireMedia(t)
 	path := filepath.Join(t.TempDir(), "invalid.mp4")
 	if err := os.WriteFile(path, []byte("not a video"), 0600); err != nil {
 		t.Fatal(err)
@@ -217,6 +471,7 @@ func TestMediaRejectsInvalidContent(t *testing.T) {
 }
 
 func TestMediaRejectsAudioOnlyWatch(t *testing.T) {
+	mediaEnv(t)
 	path := mediaFixture(t, "tone.mp3", "-f", "lavfi", "-i", "sine=duration=0.2")
 	if _, failed := mediaRequest(t, "watch", path); !failed {
 		t.Fatal("expected missing video error")

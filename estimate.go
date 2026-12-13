@@ -42,14 +42,9 @@ func estimateTokens(req Request, size int) int {
 				inspect(b.Content, tool)
 				delete(calls, b.ToolID)
 			case "text":
-				for _, a := range mediaAttachments(tool, b.Text) {
-					if ref, _ := reference(a.name, a.marker); ref != nil {
-						if ref.Sound {
-							media += int(math.Ceil(ref.Duration * 10))
-						}
-						if ref.Tool == "watch" {
-							media += int(math.Ceil(math.Min(32, ref.Duration*2))) * 510
-						}
+				for _, marker := range mediaAttachments(tool, b.Text) {
+					if record, err := loadMediaRecord(marker); err == nil {
+						media += mediaTokens(record)
 					}
 				}
 			}
@@ -59,4 +54,15 @@ func estimateTokens(req Request, size int) int {
 		inspect(m.Content, block{})
 	}
 	return (max(size, 0)+3)/4 + media
+}
+
+func mediaTokens(record *mediaRecord) int {
+	tokens := 0
+	if record.Sound {
+		tokens += int(math.Ceil(record.Duration * 10))
+	}
+	if record.Tool == "watch" {
+		tokens += int(math.Ceil(record.Duration/math.Max(0.5, record.Duration/32))) * 510
+	}
+	return tokens
 }

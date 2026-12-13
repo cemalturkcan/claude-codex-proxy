@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -16,30 +17,52 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 )
 
-const mediaPrefix = "astra-media:"
+const (
+	mediaPrefix        = "astra-media:"
+	mediaUnavailable   = "[media no longer available]"
+	mediaVersion       = "v1"
+	mediaSegment       = 1190
+	maxAudioSeconds    = 20 * 60
+	maxAudioBytes      = 50 << 20
+	mediaCacheLifetime = 7 * 24 * time.Hour
+)
 
-type mediaRef struct {
-	Tool     string
-	Path     string
-	Hash     [sha256.Size]byte
-	Duration float64
-	Sound    bool
+type mediaRecord struct {
+	Tool     string    `json:"tool"`
+	Path     string    `json:"path"`
+	Size     int64     `json:"size"`
+	MTime    time.Time `json:"mtime"`
+	SHA256   string    `json:"sha256"`
+	Duration float64   `json:"duration"`
+	Sound    bool      `json:"sound"`
 }
 
-func mediaDirectory() (string, error) {
-	dir := os.Getenv("XDG_RUNTIME_DIR")
-	if dir == "" {
-		var err error
-		dir, err = os.UserCacheDir()
+var (
+	errMediaUnavailable = errors.New("media no longer available")
+	mediaExec           = exec.CommandContext
+	mediaMarkerPattern  = regexp.MustCompile(`astra-media:[0-9a-f]{32}\b`)
+	mediaMarkerText     = regexp.MustCompile(mediaPrefix + `[[:alnum:]_-]+`)
+	mediaCleanup        sync.Once
+)
+
+func privateDir(env, fallback, name string) (string, error) {
+	base := os.Getenv(env)
+	if !filepath.IsAbs(base) {
+		home, err := os.UserHomeDir()
 		if err != nil {
 			return "", err
 		}
+		base = filepath.Join(home, fallback)
 	}
-	dir = filepath.Join(dir, "claude-codex-proxy", "media")
+	dir := filepath.Join(base, "claude-codex-proxy", name)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return "", err
 	}
@@ -48,6 +71,14 @@ func mediaDirectory() (string, error) {
 		return "", errors.New("media directory must be private")
 	}
 	return dir, nil
+}
+
+func mediaRecordDir() (string, error) {
+	return privateDir("XDG_STATE_HOME", ".local/state", "media")
+}
+
+func mediaCacheDir() (string, error) {
+	return privateDir("XDG_CACHE_HOME", ".cache", "expansions")
 }
 
 func openMedia(path string) (*os.File, error) {
@@ -63,14 +94,12 @@ func openMedia(path string) (*os.File, error) {
 	return f, nil
 }
 
-func mediaHash(f *os.File) ([sha256.Size]byte, error) {
-	var hash [sha256.Size]byte
+func mediaHash(f *os.File) (string, error) {
 	h := sha256.New()
 	if _, err := io.Copy(h, io.NewSectionReader(f, 0, math.MaxInt64)); err != nil {
-		return hash, err
+		return "", err
 	}
-	h.Sum(hash[:0])
-	return hash, nil
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func runMedia(ctx context.Context, f *os.File, program string, args ...string) ([]byte, error) {
@@ -78,7 +107,7 @@ func runMedia(ctx context.Context, f *os.File, program string, args ...string) (
 		return nil, err
 	}
 	input := []string{"-v", "error", "-protocol_whitelist", "fd", "-format_whitelist", "wav,mp3,ogg,matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,flac,aac,avi,mpegts", "-i", "fd:"}
-	cmd := exec.CommandContext(ctx, program, append(input, args...)...)
+	cmd := mediaExec(ctx, program, append(input, args...)...)
 	cmd.Stdin = f
 	data, err := cmd.Output()
 	if ctx.Err() != nil {
@@ -88,6 +117,81 @@ func runMedia(ctx context.Context, f *os.File, program string, args ...string) (
 		return nil, fmt.Errorf("%s could not read the local media: %w", program, err)
 	}
 	return data, nil
+}
+
+type mediaProbe struct {
+	duration     float64
+	sound, video bool
+}
+
+func probeMedia(ctx context.Context, f *os.File) (mediaProbe, error) {
+	data, err := runMedia(ctx, f, "ffprobe", "-show_entries", "stream=index,codec_type:stream_disposition=attached_pic:format=duration", "-of", "json")
+	if err != nil {
+		return mediaProbe{}, err
+	}
+	var out struct {
+		Format struct {
+			Duration string
+		}
+		Streams []struct {
+			Index       int
+			Type        string `json:"codec_type"`
+			Disposition struct {
+				Attached int `json:"attached_pic"`
+			}
+		}
+	}
+	if json.Unmarshal(data, &out) != nil {
+		return mediaProbe{}, errors.New("cannot read media streams")
+	}
+	var probe mediaProbe
+	streams := map[int]bool{}
+	for _, s := range out.Streams {
+		switch {
+		case s.Type == "audio":
+			probe.sound = true
+		case s.Type == "video" && s.Disposition.Attached == 0:
+			probe.video = true
+		default:
+			continue
+		}
+		streams[s.Index] = true
+	}
+	probe.duration, _ = strconv.ParseFloat(out.Format.Duration, 64)
+	if probe.duration <= 0 || math.IsNaN(probe.duration) || math.IsInf(probe.duration, 0) {
+		probe.duration, err = packetDuration(ctx, f, streams)
+	}
+	return probe, err
+}
+
+func packetDuration(ctx context.Context, f *os.File, streams map[int]bool) (float64, error) {
+	data, err := runMedia(ctx, f, "ffprobe", "-show_entries", "packet=stream_index,pts_time,duration_time", "-of", "json")
+	if err != nil {
+		return 0, err
+	}
+	var out struct {
+		Packets []struct {
+			Stream   int    `json:"stream_index"`
+			PTS      string `json:"pts_time"`
+			Duration string `json:"duration_time"`
+		}
+	}
+	if json.Unmarshal(data, &out) != nil {
+		return 0, errors.New("cannot read media packets")
+	}
+	first, last := math.Inf(1), math.Inf(-1)
+	for _, p := range out.Packets {
+		pts, err := strconv.ParseFloat(p.PTS, 64)
+		if !streams[p.Stream] || err != nil {
+			continue
+		}
+		duration, _ := strconv.ParseFloat(p.Duration, 64)
+		first, last = math.Min(first, pts), math.Max(last, pts+duration)
+	}
+	if last <= first {
+		return 0, errors.New("cannot determine media duration")
+	}
+	return last - first, nil
 }
 
 func markMedia(ctx context.Context, tool, path string) (string, error) {
@@ -103,48 +207,25 @@ func markMedia(ctx context.Context, tool, path string) (string, error) {
 		return "", err
 	}
 	defer f.Close()
-	data, err := runMedia(ctx, f, "ffprobe", "-show_entries", "stream=codec_type:stream_disposition=attached_pic:format=duration", "-of", "json")
+	probe, err := probeMedia(ctx, f)
 	if err != nil {
 		return "", err
 	}
-	var probe struct {
-		Format struct {
-			Duration float64 `json:"duration,string"`
-		}
-		Streams []struct {
-			Type        string `json:"codec_type"`
-			Disposition struct {
-				Attached int `json:"attached_pic"`
-			}
-		}
-	}
-	if json.Unmarshal(data, &probe) != nil || probe.Format.Duration <= 0 {
-		return "", errors.New("cannot determine media duration")
-	}
-	ref := mediaRef{Tool: tool, Path: path, Duration: probe.Format.Duration}
-	video := false
-	for _, s := range probe.Streams {
-		if s.Type == "audio" {
-			ref.Sound = true
-		}
-		if s.Type == "video" && s.Disposition.Attached == 0 {
-			video = true
-		}
-	}
-	if tool == "watch" && !video {
+	if tool == "watch" && !probe.video {
 		return "", errors.New("watch requires a video stream")
 	}
-	if tool == "listen" && !ref.Sound {
+	if tool == "listen" && !probe.sound {
 		return "", errors.New("listen requires an audio stream")
 	}
-	if ref.Sound && ref.Duration > 20*60 {
-		return "", errors.New("audio recordings must be no longer than 20 minutes")
-	}
-	ref.Hash, err = mediaHash(f)
+	info, err := f.Stat()
 	if err != nil {
 		return "", err
 	}
-	dir, err := mediaDirectory()
+	record := mediaRecord{Tool: tool, Path: path, Size: info.Size(), MTime: info.ModTime(), Duration: probe.duration, Sound: probe.sound}
+	if record.SHA256, err = mediaHash(f); err != nil {
+		return "", err
+	}
+	dir, err := mediaRecordDir()
 	if err != nil {
 		return "", err
 	}
@@ -155,7 +236,7 @@ func markMedia(ctx context.Context, tool, path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := json.NewEncoder(dst).Encode(ref); err != nil {
+	if err := json.NewEncoder(dst).Encode(record); err != nil {
 		dst.Close()
 		return "", err
 	}
@@ -165,79 +246,251 @@ func markMedia(ctx context.Context, tool, path string) (string, error) {
 	return mediaPrefix + token, nil
 }
 
-func reference(toolName, marker string) (*mediaRef, error) {
-	tool, ok := strings.CutPrefix(toolName, "mcp__astra-media__")
-	if !ok || (tool != "watch" && tool != "listen") || !strings.HasPrefix(strings.TrimSpace(marker), mediaPrefix) {
-		return nil, nil
+func loadMediaRecord(marker string) (*mediaRecord, error) {
+	if loc := mediaMarkerPattern.FindStringIndex(marker); loc == nil || loc[0] != 0 || loc[1] != len(marker) {
+		return nil, errMediaUnavailable
 	}
-	ref, err := loadMediaRef(marker)
+	dir, err := mediaRecordDir()
 	if err != nil {
 		return nil, err
 	}
-	if ref.Tool != tool {
-		return nil, invalidMedia
+	raw, err := os.ReadFile(filepath.Join(dir, strings.TrimPrefix(marker, mediaPrefix)))
+	var record mediaRecord
+	if err != nil || json.Unmarshal(raw, &record) != nil || (record.Tool != "listen" && record.Tool != "watch") || len(record.SHA256) != 2*sha256.Size {
+		return nil, errMediaUnavailable
 	}
-	return ref, nil
+	return &record, nil
 }
 
-var invalidMedia = errors.New("invalid or expired Astra media reference")
-
-func loadMediaRef(marker string) (*mediaRef, error) {
-	token := strings.TrimPrefix(strings.TrimSpace(marker), mediaPrefix)
-	if len(token) != 32 {
-		return nil, invalidMedia
-	}
-	if _, err := hex.DecodeString(token); err != nil {
-		return nil, invalidMedia
-	}
-	dir, err := mediaDirectory()
+func expandMedia(ctx context.Context, marker string) ([]Object, error) {
+	mediaCleanup.Do(func() { cleanMediaCache(time.Now()) })
+	record, err := loadMediaRecord(marker)
 	if err != nil {
 		return nil, err
 	}
-	raw, err := os.ReadFile(filepath.Join(dir, token))
-	var ref mediaRef
-	if err != nil || json.Unmarshal(raw, &ref) != nil {
-		return nil, invalidMedia
+	cache, err := mediaCacheDir()
+	if err != nil {
+		return nil, err
 	}
-	return &ref, nil
+	key := record.SHA256 + "-" + record.Tool + "-" + mediaVersion
+	entry := filepath.Join(cache, key)
+	if items, ok := loadExpansion(entry); ok {
+		return items, nil
+	}
+	return shareExpansion(ctx, key, func(ctx context.Context) ([]Object, error) {
+		return expandRecord(ctx, record, cache, key)
+	})
 }
 
-func expandMedia(ctx context.Context, toolName, marker string) ([]Object, error) {
-	ref, err := reference(toolName, marker)
-	if err != nil || ref == nil {
-		return nil, err
+func loadExpansion(entry string) ([]Object, bool) {
+	data, err := os.ReadFile(filepath.Join(entry, "items.json"))
+	var items []Object
+	if err != nil || json.Unmarshal(data, &items) != nil {
+		return nil, false
 	}
-	f, err := openMedia(ref.Path)
+	now := time.Now()
+	os.Chtimes(entry, now, now)
+	return items, true
+}
+
+func cleanMediaCache(now time.Time) {
+	dir, err := mediaCacheDir()
 	if err != nil {
-		return nil, err
+		return
+	}
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if info, err := e.Info(); err == nil && info.IsDir() && now.Sub(info.ModTime()) > mediaCacheLifetime {
+			os.RemoveAll(filepath.Join(dir, e.Name()))
+		}
+	}
+}
+
+type mediaFlight struct {
+	done    chan struct{}
+	items   []Object
+	err     error
+	waiters int
+	cancel  context.CancelFunc
+}
+
+var mediaFlights = struct {
+	sync.Mutex
+	runs map[string]*mediaFlight
+}{runs: map[string]*mediaFlight{}}
+
+func shareExpansion(ctx context.Context, key string, run func(context.Context) ([]Object, error)) ([]Object, error) {
+	mediaFlights.Lock()
+	f := mediaFlights.runs[key]
+	if f == nil {
+		runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		f = &mediaFlight{done: make(chan struct{}), cancel: cancel}
+		mediaFlights.runs[key] = f
+		go func() {
+			items, err := run(runCtx)
+			mediaFlights.Lock()
+			f.items, f.err = items, err
+			if mediaFlights.runs[key] == f {
+				delete(mediaFlights.runs, key)
+			}
+			mediaFlights.Unlock()
+			cancel()
+			close(f.done)
+		}()
+	}
+	f.waiters++
+	mediaFlights.Unlock()
+	select {
+	case <-f.done:
+		return f.items, f.err
+	case <-ctx.Done():
+		mediaFlights.Lock()
+		f.waiters--
+		if f.waiters == 0 {
+			f.cancel()
+			if mediaFlights.runs[key] == f {
+				delete(mediaFlights.runs, key)
+			}
+		}
+		mediaFlights.Unlock()
+		return nil, ctx.Err()
+	}
+}
+
+func expandRecord(ctx context.Context, record *mediaRecord, cache, key string) ([]Object, error) {
+	entry := filepath.Join(cache, key)
+	if items, ok := loadExpansion(entry); ok {
+		return items, nil
+	}
+	f, err := openMedia(record.Path)
+	if err != nil {
+		return nil, errMediaUnavailable
 	}
 	defer f.Close()
-	hash, err := mediaHash(f)
-	if err != nil || hash != ref.Hash {
-		return nil, errors.New("media file changed since the tool call")
+	if info, err := f.Stat(); err != nil || info.Size() != record.Size {
+		return nil, errMediaUnavailable
 	}
-	var items []Object
-	if ref.Tool == "watch" {
-		items, err = videoFrames(ctx, f, ref.Duration)
-		if err != nil {
-			return nil, err
-		}
+	if hash, err := mediaHash(f); err != nil || hash != record.SHA256 {
+		return nil, errMediaUnavailable
 	}
-	if ref.Sound {
-		audio, err := runMedia(ctx, f, "ffmpeg", "-nostdin", "-map", "0:a:0", "-map_metadata", "-1", "-ac", "2", "-b:a", "192k", "-f", "mp3", "pipe:1")
-		if err != nil {
-			return nil, err
+	tmp, err := os.MkdirTemp(cache, "."+key+"-")
+	if err != nil {
+		return nil, err
+	}
+	items, err := writeExpansion(ctx, f, record, tmp)
+	if err == nil {
+		err = os.Rename(tmp, entry)
+	}
+	if err != nil {
+		os.RemoveAll(tmp)
+		if cached, ok := loadExpansion(entry); ok && ctx.Err() == nil {
+			return cached, nil
 		}
-		if len(audio) == 0 {
-			return nil, errors.New("could not decode audio")
-		}
-		items = append(items, mediaData("audio", "audio/mpeg", audio))
+		return nil, err
 	}
 	return items, nil
 }
 
+func writeExpansion(ctx context.Context, f *os.File, record *mediaRecord, dir string) ([]Object, error) {
+	var items []Object
+	if record.Tool == "watch" {
+		frames, err := videoFrames(ctx, f, record.Duration)
+		if err != nil {
+			return nil, err
+		}
+		items = frames
+	}
+	if record.Sound {
+		work := filepath.Join(dir, "audio")
+		if err := os.Mkdir(work, 0700); err != nil {
+			return nil, err
+		}
+		audio, err := audioParts(ctx, f, work)
+		if err != nil {
+			return nil, err
+		}
+		if err := os.RemoveAll(work); err != nil {
+			return nil, err
+		}
+		items = append(items, audio...)
+	}
+	data, err := json.Marshal(items)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "items.json"), data, 0600); err != nil {
+		return nil, err
+	}
+	var stored []Object
+	if err := json.Unmarshal(data, &stored); err != nil {
+		return nil, err
+	}
+	return stored, nil
+}
+
 func mediaData(kind, mime string, data []byte) Object {
 	return Object{"type": kind, "url": "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)}
+}
+
+func audioParts(ctx context.Context, f *os.File, dir string) ([]Object, error) {
+	list := filepath.Join(dir, "parts.csv")
+	_, err := runMedia(ctx, f, "ffmpeg", "-nostdin", "-map", "0:a:0", "-map_metadata", "-1", "-ac", "1", "-c:a", "libmp3lame", "-b:a", "64k",
+		"-f", "segment", "-segment_time", strconv.Itoa(mediaSegment), "-segment_format", "mp3", "-reset_timestamps", "1",
+		"-segment_list", list, "-segment_list_type", "csv", filepath.Join(dir, "part-%03d.mp3"))
+	if err != nil {
+		return nil, err
+	}
+	raw, err := os.ReadFile(list)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := csv.NewReader(bytes.NewReader(raw)).ReadAll()
+	if err != nil || len(rows) == 0 {
+		return nil, errors.New("could not encode audio")
+	}
+	var items []Object
+	for i, row := range rows {
+		if len(row) != 3 || filepath.Base(row[0]) != row[0] {
+			return nil, errors.New("could not encode audio")
+		}
+		start, err := strconv.ParseFloat(row[1], 64)
+		if err != nil {
+			return nil, errors.New("could not encode audio")
+		}
+		data, err := verifiedAudio(ctx, filepath.Join(dir, row[0]))
+		if err != nil {
+			return nil, err
+		}
+		if len(rows) > 1 {
+			seconds := int(start)
+			items = append(items, Object{"type": "text", "text": fmt.Sprintf("Audio part %d/%d, starts at %02d:%02d", i+1, len(rows), seconds/60, seconds%60)})
+		}
+		items = append(items, mediaData("audio", "audio/mpeg", data))
+	}
+	return items, nil
+}
+
+func verifiedAudio(ctx context.Context, path string) ([]byte, error) {
+	f, err := openMedia(path)
+	if err != nil {
+		return nil, errors.New("could not encode audio")
+	}
+	defer f.Close()
+	probe, err := probeMedia(ctx, f)
+	if err != nil {
+		return nil, err
+	}
+	if !probe.sound || probe.duration > maxAudioSeconds {
+		return nil, errors.New("encoded audio part exceeds the audio duration limit")
+	}
+	data, err := io.ReadAll(io.NewSectionReader(f, 0, maxAudioBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxAudioBytes {
+		return nil, errors.New("encoded audio part exceeds the audio size limit")
+	}
+	return data, nil
 }
 
 func videoFrames(ctx context.Context, f *os.File, duration float64) ([]Object, error) {
@@ -253,8 +506,8 @@ func videoFrames(ctx context.Context, f *os.File, duration float64) ([]Object, e
 		if end < 0 {
 			return nil, errors.New("incomplete video frame")
 		}
-		stamp := fmt.Sprintf("Video frame at %.3fs", float64(i)*interval)
-		items = append(items, Object{"type": "text", "text": stamp}, mediaData("image", "image/jpeg", data[:end+2]))
+		at := strconv.FormatFloat(math.Round(float64(i)*interval*1000)/1000, 'f', -1, 64)
+		items = append(items, Object{"type": "text", "text": "Video frame at " + at + " s"}, mediaData("image", "image/jpeg", data[:end+2]))
 		data = data[end+2:]
 	}
 	if len(items) == 0 {
@@ -263,57 +516,24 @@ func videoFrames(ctx context.Context, f *os.File, duration float64) ([]Object, e
 	return items, nil
 }
 
-type mediaAttachment struct {
-	name, marker string
-	err          error
-}
-
-var mediaMarker = regexp.MustCompile(mediaPrefix + `[[:alnum:]_-]+`)
-var replMediaCall = regexp.MustCompile(`(?s)//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\x60(?:\\.|[^\x60\\])*\x60|` +
-	`\bglobalThis\s*\[\s*["'](mcp__astra-media__(?:listen|watch))["']\s*\]`)
-var replLog = regexp.MustCompile(`(?s)<log>(.*?)</log>`)
-
-func redactMedia(text string) string {
-	if !strings.Contains(text, mediaPrefix) {
-		return text
+func redactMedia(item json.RawMessage) json.RawMessage {
+	if !bytes.Contains(item, []byte(mediaPrefix)) {
+		return item
 	}
-	return mediaMarker.ReplaceAllString(text, "[media reference omitted]")
+	return mediaMarkerText.ReplaceAll(item, []byte("[media reference omitted]"))
 }
 
-func mediaAttachments(call block, text string) []mediaAttachment {
+func mediaAttachments(call block, text string) []string {
 	switch call.Name {
-	case "mcp__astra-media__listen", "mcp__astra-media__watch":
-		return []mediaAttachment{{name: call.Name, marker: text}}
-	case "REPL":
+	case "mcp__astra-media__listen", "mcp__astra-media__watch", "REPL":
 	default:
 		return nil
 	}
-	var script struct{ Code string }
-	if !strings.HasPrefix(strings.TrimSpace(text), "<repl-output>") || !strings.Contains(text, mediaPrefix) || json.Unmarshal(call.Input, &script) != nil {
-		return nil
-	}
-	tools := map[string]bool{}
-	for _, match := range replMediaCall.FindAllStringSubmatch(script.Code, -1) {
-		if match[1] != "" {
-			tools[match[1]] = true
+	var markers []string
+	for _, marker := range mediaMarkerPattern.FindAllString(text, -1) {
+		if !slices.Contains(markers, marker) {
+			markers = append(markers, marker)
 		}
 	}
-	if len(tools) == 0 {
-		return nil
-	}
-	var items []mediaAttachment
-	for _, log := range replLog.FindAllStringSubmatch(text, -1) {
-		for _, marker := range mediaMarker.FindAllString(log[1], -1) {
-			ref, err := loadMediaRef(marker)
-			if err != nil {
-				items = append(items, mediaAttachment{marker: marker, err: err})
-				continue
-			}
-			name := "mcp__astra-media__" + ref.Tool
-			if tools[name] {
-				items = append(items, mediaAttachment{name: name, marker: marker})
-			}
-		}
-	}
-	return items
+	return markers
 }
