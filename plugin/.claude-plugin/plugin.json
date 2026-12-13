@@ -1,0 +1,5 @@
+{
+  "name": "claude-codex-proxy",
+  "version": "1.0.0",
+  "description": "Route GPT-6.3 Astra turns through the local Codex gateway."
+}
