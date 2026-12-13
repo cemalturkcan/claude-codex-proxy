@@ -486,6 +486,7 @@ func TestPingEveryFifteenSecondsAfterCommit(t *testing.T) {
 	go env.clock.fire(t, 60*time.Second)
 	stream := openStream(t, server, plainRequest)
 	stream.next(t)
+	stream.next(t)
 	env.clock.fire(t, 15*time.Second)
 	if name := stream.next(t); name != "ping" {
 		t.Fatal(name)

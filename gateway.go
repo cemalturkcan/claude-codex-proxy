@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +25,7 @@ const (
 	maxBodyBytes = 256 << 20
 	commitAfter  = 60 * time.Second
 	pingEvery    = 15 * time.Second
+	deltaEvery   = 60 * time.Second
 	detachedCap  = 30 * time.Minute
 	keepDetached = 10 * time.Minute
 	recallFor    = 2 * time.Minute
@@ -33,10 +35,11 @@ const (
 const threadNotFound = "{\"type\":\"error\",\"error\":{\"type\":\"not_found_error\",\"message\":\"No thread state was found for the requested `previous_message_id`. Replay the full conversation with `thread: {\\\"type\\\": \\\"create\\\"}` to start a new Thread.\",\"details\":{\"error_code\":\"thread_not_found\"}}}"
 
 var (
-	errNotFound    = &APIError{404, "not_found_error", "Not found."}
-	errInvalidBody = &APIError{400, "invalid_request_error", "Invalid Messages request body."}
-	errDetachedCap = &APIError{500, "api_error", "Astra request took longer than 30 minutes."}
-	errCapReached  = errors.New("detached request cap reached")
+	keepaliveSignature = carrierPrefix + base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"k":1}`))
+	errNotFound        = &APIError{404, "not_found_error", "Not found."}
+	errInvalidBody     = &APIError{400, "invalid_request_error", "Invalid Messages request body."}
+	errDetachedCap     = &APIError{500, "api_error", "Astra request took longer than 30 minutes."}
+	errCapReached      = errors.New("detached request cap reached")
 )
 
 type clock interface {
@@ -225,7 +228,7 @@ func (g *Gateway) messages(w http.ResponseWriter, r *http.Request, req Request, 
 	} else {
 		x.sink = &jsonSink{w: w, id: g.newID("msg_"), model: req.Model}
 	}
-	defer func() { x.stopPing() }()
+	defer x.stopTimers()
 	err := x.pinIdentity(w)
 	key := requestKey{x.pin, x.ids.Thread, hash}
 	if err == nil {
@@ -397,17 +400,52 @@ type exchange struct {
 	stopCommit func()
 	pingC      <-chan time.Time
 	pingStop   func()
+	deltaC     <-chan time.Time
+	deltaStop  func()
+	live       bool
 }
 
-func (x *exchange) stopPing() {
-	if x.pingStop != nil {
-		x.pingStop()
+func stopTimer(stop func()) {
+	if stop != nil {
+		stop()
 	}
 }
 
+func (x *exchange) stopTimers() {
+	stopTimer(x.pingStop)
+	stopTimer(x.deltaStop)
+}
+
 func (x *exchange) armPing() {
-	x.stopPing()
+	stopTimer(x.pingStop)
 	x.pingC, x.pingStop = x.g.clock.After(pingEvery)
+}
+
+func (x *exchange) armDelta() {
+	stopTimer(x.deltaStop)
+	x.deltaC, x.deltaStop = x.g.clock.After(deltaEvery)
+}
+
+func (x *exchange) watchLiveness() {
+	if !x.live {
+		if !x.sink.committed() {
+			return
+		}
+		x.live = true
+		if x.commitC != nil {
+			x.stopCommit()
+			x.commitC = nil
+		}
+		x.armPing()
+		x.armDelta()
+		return
+	}
+	if x.sink.wrote() {
+		x.armPing()
+	}
+	if x.sink.contentDelta() {
+		x.armDelta()
+	}
 }
 
 func (x *exchange) pinIdentity(w http.ResponseWriter) error {
@@ -524,9 +562,7 @@ func (x *exchange) consume(stream *backendStream, rs *responseStream) (streamSta
 			if err != nil || state != streaming {
 				return state, err
 			}
-			if x.sink.wrote() {
-				x.armPing()
-			}
+			x.watchLiveness()
 		case err := <-failed:
 			switch {
 			case x.ctx.Err() != nil:
@@ -539,15 +575,20 @@ func (x *exchange) consume(stream *backendStream, rs *responseStream) (streamSta
 			return streaming, errStreamCut
 		case <-x.commitC:
 			x.commitC = nil
-			if err := x.sink.commit(); err != nil {
+			if err := x.sink.commitIdle(); err != nil {
 				return streaming, err
 			}
-			x.armPing()
+			x.watchLiveness()
 		case <-x.pingC:
 			if err := x.sink.ping(); err != nil {
 				return streaming, err
 			}
-			x.armPing()
+			x.watchLiveness()
+		case <-x.deltaC:
+			if err := x.sink.keepalive(); err != nil {
+				return streaming, err
+			}
+			x.watchLiveness()
 		}
 	}
 }
@@ -566,7 +607,10 @@ func (e *clientWriteError) Error() string { return "client write failed: " + e.e
 type messageSink interface {
 	streamSink
 	commit() error
+	commitIdle() error
 	committed() bool
+	keepalive() error
+	contentDelta() bool
 	ping() error
 	wrote() bool
 	finish(stop string, usage anthropicUsage) error
@@ -603,13 +647,15 @@ type toolUseBlock struct {
 }
 
 type sseSink struct {
-	w       http.ResponseWriter
-	id      string
-	model   string
-	index   int
-	kind    string
-	started bool
-	written bool
+	w         http.ResponseWriter
+	id        string
+	model     string
+	index     int
+	openKind  string
+	holding   bool
+	started   bool
+	written   bool
+	delivered bool
 }
 
 type indexed struct {
@@ -658,12 +704,63 @@ func (s *sseSink) event(name string, payload any) error {
 	return s.send(name, encodeJSON(payload))
 }
 
+func (s *sseSink) commitIdle() error {
+	if s.started {
+		return nil
+	}
+	if err := s.commit(); err != nil {
+		return err
+	}
+	return s.openKeepalive()
+}
+
+func (s *sseSink) openKeepalive() error {
+	if err := s.start("thinking"); err != nil {
+		return err
+	}
+	s.holding = true
+	return nil
+}
+
+func (s *sseSink) closeKeepalive() error {
+	if !s.holding {
+		return nil
+	}
+	s.holding = false
+	if err := s.signature(keepaliveSignature); err != nil {
+		return err
+	}
+	return s.close()
+}
+
+func (s *sseSink) keepalive() error {
+	if s.openKind == "" {
+		if err := s.openKeepalive(); err != nil {
+			return err
+		}
+	}
+	return s.delta(s.openKind, "")
+}
+
+func (s *sseSink) contentDelta() bool {
+	d := s.delivered
+	s.delivered = false
+	return d
+}
+
 func (s *sseSink) open(kind string) error {
+	if err := s.closeKeepalive(); err != nil {
+		return err
+	}
+	return s.start(kind)
+}
+
+func (s *sseSink) start(kind string) error {
 	var block any = textBlock{Type: "text"}
 	if kind == "thinking" {
 		block = thinkingBlock{Type: "thinking"}
 	}
-	s.kind = kind
+	s.openKind = kind
 	return s.event("content_block_start", struct {
 		indexed
 		Block any `json:"content_block"`
@@ -678,6 +775,7 @@ func (s *sseSink) blockDelta(delta any) error {
 }
 
 func (s *sseSink) delta(kind, text string) error {
+	s.delivered = true
 	if kind == "thinking" {
 		return s.blockDelta(struct {
 			Type     string `json:"type"`
@@ -700,10 +798,14 @@ func (s *sseSink) signature(sig string) error {
 func (s *sseSink) close() error {
 	err := s.event("content_block_stop", indexed{"content_block_stop", s.index})
 	s.index++
+	s.openKind = ""
 	return err
 }
 
 func (s *sseSink) tool(id, name string, input json.RawMessage) error {
+	if err := s.closeKeepalive(); err != nil {
+		return err
+	}
 	err := s.event("content_block_start", struct {
 		indexed
 		Block toolUseBlock `json:"content_block"`
@@ -727,6 +829,9 @@ func (s *sseSink) ping() error {
 }
 
 func (s *sseSink) finish(stop string, usage anthropicUsage) error {
+	if err := s.closeKeepalive(); err != nil {
+		return err
+	}
 	err := s.event("message_delta", struct {
 		Type  string `json:"type"`
 		Delta struct {
@@ -768,10 +873,13 @@ type jsonSink struct {
 	sig     string
 }
 
-func (s *jsonSink) commit() error   { return nil }
-func (s *jsonSink) committed() bool { return false }
-func (s *jsonSink) ping() error     { return nil }
-func (s *jsonSink) wrote() bool     { return false }
+func (s *jsonSink) commit() error      { return nil }
+func (s *jsonSink) commitIdle() error  { return nil }
+func (s *jsonSink) committed() bool    { return false }
+func (s *jsonSink) keepalive() error   { return nil }
+func (s *jsonSink) contentDelta() bool { return false }
+func (s *jsonSink) ping() error        { return nil }
+func (s *jsonSink) wrote() bool        { return false }
 
 func (s *jsonSink) open(kind string) error {
 	s.kind, s.sig = kind, ""

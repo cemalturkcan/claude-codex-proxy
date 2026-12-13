@@ -156,6 +156,7 @@ func endTurnFalse(usage string) string {
 
 type fakeTimer struct {
 	d       time.Duration
+	at      time.Time
 	c       chan time.Time
 	stopped bool
 }
@@ -184,8 +185,8 @@ func (f *fakeClock) advance(d time.Duration) {
 }
 
 func (f *fakeClock) After(d time.Duration) (<-chan time.Time, func()) {
-	timer := &fakeTimer{d: d, c: make(chan time.Time, 1)}
 	f.mu.Lock()
+	timer := &fakeTimer{d: d, at: f.now, c: make(chan time.Time, 1)}
 	f.timers = append(f.timers, timer)
 	f.mu.Unlock()
 	f.added <- struct{}{}
@@ -198,13 +199,18 @@ func (f *fakeClock) After(d time.Duration) (<-chan time.Time, func()) {
 
 func (f *fakeClock) armed(t *testing.T, d time.Duration) {
 	t.Helper()
+	f.armedAt(t, d)
+}
+
+func (f *fakeClock) armedAt(t *testing.T, d time.Duration) time.Time {
+	t.Helper()
 	deadline := time.After(5 * time.Second)
 	for {
 		f.mu.Lock()
-		for _, timer := range f.timers {
-			if timer.d == d && !timer.stopped {
+		for i := len(f.timers) - 1; i >= 0; i-- {
+			if timer := f.timers[i]; timer.d == d && !timer.stopped {
 				f.mu.Unlock()
-				return
+				return timer.at
 			}
 		}
 		f.mu.Unlock()
