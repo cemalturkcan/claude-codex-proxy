@@ -1,312 +1,593 @@
 package main
 
 import (
-	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
+	"log"
+	"math/big"
 	"net/http"
-	"net/http/httputil"
-	"net/url"
-	"path"
 	"strings"
 	"time"
 )
 
-func gateway(upstream *url.URL, translate func(context.Context, Request) (Turn, error), generate Generate) http.Handler {
-	proxy := &httputil.ReverseProxy{
-		Rewrite: func(r *httputil.ProxyRequest) { r.SetURL(upstream) },
-		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			gatewayFailure(w, &APIError{502, "api_error", "Anthropic request failed"})
-		},
+var version = "dev"
+
+const (
+	maxBodyBytes = 256 << 20
+	commitAfter  = 60 * time.Second
+	pingEvery    = 15 * time.Second
+	base62       = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+)
+
+const threadNotFound = "{\"type\":\"error\",\"error\":{\"type\":\"not_found_error\",\"message\":\"No thread state was found for the requested `previous_message_id`. Replay the full conversation with `thread: {\\\"type\\\": \\\"create\\\"}` to start a new Thread.\",\"details\":{\"error_code\":\"thread_not_found\"}}}"
+
+var (
+	errNotFound    = &APIError{404, "not_found_error", "Not found."}
+	errInvalidBody = &APIError{400, "invalid_request_error", "Invalid Messages request body."}
+)
+
+type clock interface {
+	After(time.Duration) (<-chan time.Time, func())
+}
+
+type realClock struct{}
+
+func (realClock) After(d time.Duration) (<-chan time.Time, func()) {
+	timer := time.NewTimer(d)
+	return timer.C, func() { timer.Stop() }
+}
+
+func randomID(prefix string) string {
+	var b strings.Builder
+	b.WriteString(prefix)
+	limit := big.NewInt(int64(len(base62)))
+	for range 24 {
+		n, _ := rand.Int(rand.Reader, limit)
+		b.WriteByte(base62[n.Int64()])
 	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !gatewayLocal(r) {
-			gatewayFailure(w, &APIError{403, "permission_error", "Local clients only"})
-			return
-		}
-		endpoint := path.Clean(r.URL.Path)
-		if r.Method == http.MethodGet && (endpoint == "/v1/models" || endpoint == "/v1/models/"+astra) {
-			model := Object{"type": "model", "id": astra, "display_name": "GPT-6.3 Astra", "created_at": "1970-01-01T00:00:00Z", "lifecycle": "active"}
-			if endpoint == "/v1/models" {
-				model = Object{"data": []Object{model}, "first_id": astra, "last_id": astra, "has_more": false}
-			}
-			gatewayJSON(w, 200, model)
-			return
-		}
-		if endpoint != "/v1/messages" && endpoint != "/v1/messages/count_tokens" {
-			proxy.ServeHTTP(w, r)
-			return
-		}
-		if r.Method != http.MethodPost {
-			gatewayFailure(w, &APIError{405, "invalid_request_error", "Expected POST"})
-			return
-		}
-		body, err := io.ReadAll(r.Body)
-		var route struct{ Model string }
-		if err != nil || json.Unmarshal(body, &route) != nil || route.Model == "" {
-			gatewayFailure(w, &APIError{400, "invalid_request_error", "Expected JSON with a model"})
-			return
-		}
-		if strings.HasPrefix(route.Model, "claude-") {
-			r.Body = io.NopCloser(bytes.NewReader(body))
-			proxy.ServeHTTP(w, r)
-			return
-		}
-		if route.Model != astra {
-			gatewayFailure(w, &APIError{404, "not_found_error", "Unknown model"})
-			return
-		}
-		var req Request
-		if json.Unmarshal(body, &req) != nil {
-			gatewayFailure(w, &APIError{400, "invalid_request_error", "Invalid Messages request"})
-			return
-		}
-		if endpoint == "/v1/messages/count_tokens" {
-			gatewayJSON(w, 200, Object{"input_tokens": estimateTokens(req, len(body))})
-			return
-		}
-		turn, err := translate(r.Context(), req)
-		if err != nil {
-			gatewayFailure(w, gatewayAPIError(err, &APIError{400, "invalid_request_error", "Invalid Messages request"}))
-			return
-		}
-		response := gatewayResponse{inputTokens: estimateTokens(req, len(body)), w: w, stream: req.Stream, id: "msg_" + rand.Text(), reason: "end_turn", content: []Object{}}
-		ticker := time.NewTicker(15 * time.Second)
-		defer ticker.Stop()
-		if err := response.generate(r.Context(), generate, turn, ticker.C); err != nil {
-			apiErr := gatewayAPIError(err, &APIError{502, "api_error", "Generation failed"})
-			if response.started {
-				response.send("error", gatewayErrorBody(apiErr))
-			} else {
-				gatewayFailure(w, apiErr)
-			}
-			return
-		}
-		response.finish()
-	})
+	return b.String()
 }
 
-func gatewayLocal(r *http.Request) bool {
-	remote, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil || !net.ParseIP(remote).IsLoopback() || r.Header.Get("Origin") != "" || r.Header.Get("Sec-Fetch-Site") != "" {
-		return false
-	}
-	host := r.Host
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
-	return strings.EqualFold(host, "localhost") || net.ParseIP(strings.Trim(host, "[]")).IsLoopback()
+type Gateway struct {
+	ctx     context.Context
+	auth    *AuthStore
+	backend *Backend
+	expand  mediaExpander
+	clock   clock
+	idle    time.Duration
+	newID   func(string) string
+	logger  *log.Logger
 }
 
-func gatewayAPIError(err error, fallback *APIError) *APIError {
-	var e *APIError
-	if errors.As(err, &e) {
-		return e
-	}
-	return fallback
+func NewGateway(ctx context.Context, auth *AuthStore, backend *Backend, expand mediaExpander) *Gateway {
+	return &Gateway{ctx: ctx, auth: auth, backend: backend, expand: expand, clock: realClock{}, idle: defaultIdle, newID: randomID, logger: log.Default()}
 }
 
-func gatewayErrorBody(err *APIError) Object {
-	return Object{"type": "error", "error": Object{"type": err.Kind, "message": err.Message}}
-}
-
-func gatewayFailure(w http.ResponseWriter, err *APIError) {
-	gatewayJSON(w, err.Status, gatewayErrorBody(err))
-}
-
-func gatewayJSON(w http.ResponseWriter, status int, body Object) {
+func writeJSON(w http.ResponseWriter, status int, body []byte) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(body)
+	w.Write(append(body, '\n'))
 }
 
-type gatewayResponse struct {
-	w            http.ResponseWriter
-	stream       bool
-	started      bool
-	id           string
-	reason       string
-	content      []Object
-	index        int
-	text         strings.Builder
-	textOpen     bool
-	inputTokens  int
-	outputTokens int
-	outputBytes  int
+type errorBody struct {
+	Type  string `json:"type"`
+	Error struct {
+		Type    string `json:"type"`
+		Message string `json:"message"`
+	} `json:"error"`
 }
 
-func (s *gatewayResponse) usage() Object {
-	return Object{"input_tokens": s.inputTokens, "output_tokens": s.outputTokens}
+func errorJSON(kind, message string) []byte {
+	body := errorBody{Type: "error"}
+	body.Error.Type, body.Error.Message = kind, message
+	return encodeJSON(body)
 }
 
-func (s *gatewayResponse) message(reason any) Object {
-	return Object{"type": "message", "id": s.id, "model": astra, "role": "assistant", "content": s.content, "stop_reason": reason, "stop_sequence": nil, "usage": s.usage()}
+func writeFailure(w http.ResponseWriter, err *APIError) {
+	writeJSON(w, err.Status, errorJSON(err.Kind, err.Message))
 }
 
-func (s *gatewayResponse) send(name string, event Object) error {
-	event["type"] = name
-	data, err := json.Marshal(event)
+func readBody(r *http.Request) ([]byte, error) {
+	var reader io.Reader = r.Body
+	if strings.EqualFold(r.Header.Get("Content-Encoding"), "gzip") {
+		zr, err := gzip.NewReader(r.Body)
+		if err != nil {
+			return nil, errInvalidBody
+		}
+		defer zr.Close()
+		reader = zr
+	}
+	body, err := io.ReadAll(io.LimitReader(reader, maxBodyBytes+1))
+	if err != nil {
+		return nil, errInvalidBody
+	}
+	if len(body) > maxBodyBytes {
+		return nil, overflow(0)
+	}
+	return body, nil
+}
+
+func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("request-id", g.newID("req_"))
+	w.Header().Set("x-astra-version", version)
+	path := r.URL.Path
+	if r.Method != http.MethodPost || path != "/v1/messages" && path != "/v1/messages/count_tokens" {
+		writeFailure(w, errNotFound)
+		return
+	}
+	body, err := readBody(r)
+	if err != nil {
+		writeFailure(w, classify(err, 0))
+		return
+	}
+	var req Request
+	if json.Unmarshal(body, &req) != nil {
+		writeFailure(w, errInvalidBody)
+		return
+	}
+	if path == "/v1/messages/count_tokens" {
+		if pin, err := g.auth.Pin(); err == nil {
+			w.Header().Set("x-astra-account", pin.Hash())
+		}
+		writeJSON(w, http.StatusOK, encodeJSON(struct {
+			InputTokens int `json:"input_tokens"`
+		}{estimateTokens(req, len(body))}))
+		return
+	}
+	if req.Thread != nil && req.Thread.Type == "continue" {
+		writeJSON(w, http.StatusNotFound, []byte(threadNotFound))
+		return
+	}
+	g.messages(w, r, req, estimateTokens(req, len(body)))
+}
+
+func (g *Gateway) messages(w http.ResponseWriter, r *http.Request, req Request, estimate int) {
+	ctx := r.Context()
+	x := &exchange{g: g, ctx: ctx, req: req, estimate: estimate}
+	if req.Stream {
+		x.commitC, x.stopCommit = g.clock.After(commitAfter)
+		defer x.stopCommit()
+		x.sink = &sseSink{w: w, id: g.newID("msg_"), model: req.Model}
+	} else {
+		x.sink = &jsonSink{w: w, id: g.newID("msg_"), model: req.Model}
+	}
+	defer func() { x.stopPing() }()
+	err := x.prepare(w, r)
+	if err == nil {
+		err = x.run()
+	}
+	if err == nil {
+		return
+	}
+	var writeErr *clientWriteError
+	if ctx.Err() != nil || errors.As(err, &writeErr) {
+		g.logger.Printf("astra: client left before the response finished")
+		return
+	}
+	apiErr := classify(err, estimate)
+	g.logger.Printf("astra: %d %s", apiErr.Status, apiErr.Kind)
+	x.sink.fail(apiErr)
+}
+
+type exchange struct {
+	g          *Gateway
+	ctx        context.Context
+	req        Request
+	estimate   int
+	pin        Identity
+	account    string
+	shape      modelShape
+	tr         translation
+	ids        requestIDs
+	sink       messageSink
+	commitC    <-chan time.Time
+	stopCommit func()
+	pingC      <-chan time.Time
+	pingStop   func()
+}
+
+func (x *exchange) stopPing() {
+	if x.pingStop != nil {
+		x.pingStop()
+	}
+}
+
+func (x *exchange) armPing() {
+	x.stopPing()
+	x.pingC, x.pingStop = x.g.clock.After(pingEvery)
+}
+
+func (x *exchange) prepare(w http.ResponseWriter, r *http.Request) error {
+	pin, err := x.g.auth.Pin()
 	if err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(s.w, "event: %s\ndata: %s\n\n", name, data); err != nil {
+	x.pin, x.account = pin, pin.Hash()
+	w.Header().Set("x-astra-account", x.account)
+	if x.shape, err = x.g.backend.Shape(x.ctx, pin, x.req.Model); err != nil {
 		return err
 	}
-	return http.NewResponseController(s.w).Flush()
-}
-
-func (s *gatewayResponse) start() error {
-	if !s.stream || s.started {
-		return nil
+	if x.tr, err = translate(x.ctx, x.req, x.account, x.shape.Lite, x.g.expand); err != nil {
+		return err
 	}
-	s.started = true
-	s.w.Header().Set("Content-Type", "text/event-stream")
-	s.w.Header().Set("Cache-Control", "no-cache")
-	return s.send("message_start", Object{"message": s.message(nil)})
-}
-
-func (s *gatewayResponse) stopBlock() error {
-	if s.stream {
-		if err := s.send("content_block_stop", Object{"index": s.index}); err != nil {
-			return err
-		}
+	if x.tr.Dropped > 0 {
+		x.g.logger.Printf("astra: dropped %d thinking blocks", x.tr.Dropped)
 	}
-	s.index++
+	x.ids = requestIDsFor(r.Header.Get("x-astra-cache-key"), r.Header.Get("x-astra-loop-key"))
 	return nil
 }
 
-func (s *gatewayResponse) closeText() error {
-	if !s.textOpen {
-		return nil
-	}
-	if !s.stream {
-		s.content = append(s.content, Object{"type": "text", "text": s.text.String()})
-		s.text.Reset()
-	}
-	s.textOpen = false
-	return s.stopBlock()
-}
-
-func (s *gatewayResponse) emit(e Event) error {
-	e.ToolName = strings.TrimPrefix(e.ToolName, "client_")
-	if e.InputTokens != 0 {
-		s.inputTokens = e.InputTokens
-	}
-	if e.OutputTokens != 0 {
-		s.outputTokens = e.OutputTokens
-	}
-	if e.Text == "" && e.ToolID == "" && e.ToolName == "" {
-		return nil
-	}
-	if e.Text != "" {
-		s.outputBytes += len(e.Text)
-		return s.writeText(e.Text)
-	}
-	if s.outputTokens == 0 {
-		s.outputTokens = (s.outputBytes + len(e.Arguments) + len(e.ToolName) + 3) / 4
-	}
-	return s.writeTool(e)
-}
-
-func (s *gatewayResponse) writeText(text string) error {
-	if err := s.start(); err != nil {
-		return err
-	}
-
-	if s.stream && !s.textOpen {
-		if err := s.send("content_block_start", Object{"index": s.index, "content_block": Object{"type": "text", "text": ""}}); err != nil {
+func (x *exchange) run() error {
+	input := x.tr.Input
+	output := 0
+	for n := 0; ; n++ {
+		if n > maxContinuations {
+			return errContinuations
+		}
+		body := requestBody(x.req.Model, x.shape, x.tr, input, x.ids.Cache)
+		stream, err := x.g.backend.Open(x.ctx, x.pin, x.ids, x.shape.Lite, body, x.g.idle)
+		if err != nil {
+			var failure *backendFailure
+			if errors.As(err, &failure) && refreshesModels(failure) {
+				x.g.backend.staleModels(x.pin)
+			}
 			return err
 		}
+		rs := newResponseStream(x.sink, x.account, x.req.Model)
+		state, err := x.consume(stream, rs)
+		stream.close()
+		if err != nil {
+			return err
+		}
+		for reason, count := range rs.removed {
+			x.g.logger.Printf("astra: backend removed %d reasoning items (%s)", count, reason)
+		}
+		if rs.usage != nil {
+			output += rs.usage.OutputTokens
+		} else {
+			output += max(1, rs.outBytes/4)
+		}
+		if state == completed {
+			usage := anthropicUsage{Input: x.estimate, Output: output}
+			if u := rs.usage; u != nil {
+				usage.Input = max(u.InputTokens-u.InputDetails.Cached-u.InputDetails.Write, 0)
+				usage.CacheRead, usage.CacheWrite = u.InputDetails.Cached, u.InputDetails.Write
+			}
+			return x.sink.finish(stopReason(rs), usage)
+		}
+		input = append(append([]json.RawMessage{}, input...), rs.appended...)
 	}
-	s.textOpen = true
-	if s.stream {
-		return s.send("content_block_delta", Object{"index": s.index, "delta": Object{"type": "text_delta", "text": text}})
+}
+
+func stopReason(rs *responseStream) string {
+	if len(rs.calls) > 0 {
+		return "tool_use"
 	}
+	return "end_turn"
+}
+
+func (x *exchange) consume(stream *backendStream, rs *responseStream) (streamState, error) {
+	items := make(chan sseItem)
+	failed := make(chan error, 1)
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		reader := newSSEReader(stream.body)
+		for {
+			item, err := reader.next()
+			if err != nil {
+				failed <- err
+				return
+			}
+			stream.touch()
+			select {
+			case items <- item:
+			case <-done:
+				return
+			}
+		}
+	}()
+	for {
+		select {
+		case <-x.ctx.Done():
+			return streaming, x.ctx.Err()
+		case item := <-items:
+			if item.comment {
+				continue
+			}
+			state, err := rs.handle(item.data)
+			if err != nil || state != streaming {
+				return state, err
+			}
+			if x.sink.wrote() {
+				x.armPing()
+			}
+		case err := <-failed:
+			switch {
+			case x.ctx.Err() != nil:
+				return streaming, x.ctx.Err()
+			case errors.Is(err, io.EOF):
+				return streaming, rs.eof()
+			case errors.Is(context.Cause(stream.ctx), errIdle):
+				return streaming, errIdle
+			}
+			return streaming, errStreamCut
+		case <-x.commitC:
+			x.commitC = nil
+			if err := x.sink.commit(); err != nil {
+				return streaming, err
+			}
+			x.armPing()
+		case <-x.pingC:
+			if err := x.sink.ping(); err != nil {
+				return streaming, err
+			}
+			x.armPing()
+		}
+	}
+}
+
+type anthropicUsage struct {
+	Input      int `json:"input_tokens"`
+	Output     int `json:"output_tokens"`
+	CacheRead  int `json:"cache_read_input_tokens"`
+	CacheWrite int `json:"cache_creation_input_tokens"`
+}
+
+type clientWriteError struct{ err error }
+
+func (e *clientWriteError) Error() string { return "client write failed: " + e.err.Error() }
+
+type messageSink interface {
+	streamSink
+	commit() error
+	ping() error
+	wrote() bool
+	finish(stop string, usage anthropicUsage) error
+	fail(err *APIError)
+}
+
+type messageJSON struct {
+	ID           string         `json:"id"`
+	Type         string         `json:"type"`
+	Role         string         `json:"role"`
+	Model        string         `json:"model"`
+	Content      []any          `json:"content"`
+	StopReason   *string        `json:"stop_reason"`
+	StopSequence *string        `json:"stop_sequence"`
+	Usage        anthropicUsage `json:"usage"`
+}
+
+type thinkingBlock struct {
+	Type      string `json:"type"`
+	Thinking  string `json:"thinking"`
+	Signature string `json:"signature"`
+}
+
+type textBlock struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type toolUseBlock struct {
+	Type  string          `json:"type"`
+	ID    string          `json:"id"`
+	Name  string          `json:"name"`
+	Input json.RawMessage `json:"input"`
+}
+
+type sseSink struct {
+	w       http.ResponseWriter
+	id      string
+	model   string
+	index   int
+	kind    string
+	started bool
+	written bool
+}
+
+type indexed struct {
+	Type  string `json:"type"`
+	Index int    `json:"index"`
+}
+
+func (s *sseSink) send(name string, payload []byte) error {
+	if _, err := fmt.Fprintf(s.w, "event: %s\ndata: %s\n\n", name, payload); err != nil {
+		return &clientWriteError{err}
+	}
+	if err := http.NewResponseController(s.w).Flush(); err != nil {
+		return &clientWriteError{err}
+	}
+	s.written = true
+	return nil
+}
+
+func (s *sseSink) wrote() bool {
+	w := s.written && s.started
+	s.written = false
+	return w
+}
+
+func (s *sseSink) commit() error {
+	if s.started {
+		return nil
+	}
+	s.started = true
+	h := s.w.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-cache")
+	s.w.WriteHeader(http.StatusOK)
+	return s.send("message_start", encodeJSON(struct {
+		Type    string      `json:"type"`
+		Message messageJSON `json:"message"`
+	}{"message_start", messageJSON{ID: s.id, Type: "message", Role: "assistant", Model: s.model, Content: []any{}}}))
+}
+
+func (s *sseSink) event(name string, payload any) error {
+	if err := s.commit(); err != nil {
+		return err
+	}
+	return s.send(name, encodeJSON(payload))
+}
+
+func (s *sseSink) open(kind string) error {
+	var block any = textBlock{Type: "text"}
+	if kind == "thinking" {
+		block = thinkingBlock{Type: "thinking"}
+	}
+	s.kind = kind
+	return s.event("content_block_start", struct {
+		indexed
+		Block any `json:"content_block"`
+	}{indexed{"content_block_start", s.index}, block})
+}
+
+func (s *sseSink) blockDelta(delta any) error {
+	return s.event("content_block_delta", struct {
+		indexed
+		Delta any `json:"delta"`
+	}{indexed{"content_block_delta", s.index}, delta})
+}
+
+func (s *sseSink) delta(kind, text string) error {
+	if kind == "thinking" {
+		return s.blockDelta(struct {
+			Type     string `json:"type"`
+			Thinking string `json:"thinking"`
+		}{"thinking_delta", text})
+	}
+	return s.blockDelta(struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}{"text_delta", text})
+}
+
+func (s *sseSink) signature(sig string) error {
+	return s.blockDelta(struct {
+		Type      string `json:"type"`
+		Signature string `json:"signature"`
+	}{"signature_delta", sig})
+}
+
+func (s *sseSink) close() error {
+	err := s.event("content_block_stop", indexed{"content_block_stop", s.index})
+	s.index++
+	return err
+}
+
+func (s *sseSink) tool(id, name string, input json.RawMessage) error {
+	err := s.event("content_block_start", struct {
+		indexed
+		Block toolUseBlock `json:"content_block"`
+	}{indexed{"content_block_start", s.index}, toolUseBlock{"tool_use", id, name, json.RawMessage("{}")}})
+	if err == nil {
+		err = s.blockDelta(struct {
+			Type    string `json:"type"`
+			Partial string `json:"partial_json"`
+		}{"input_json_delta", string(input)})
+	}
+	if err == nil {
+		err = s.close()
+	}
+	return err
+}
+
+func (s *sseSink) ping() error {
+	return s.event("ping", struct {
+		Type string `json:"type"`
+	}{"ping"})
+}
+
+func (s *sseSink) finish(stop string, usage anthropicUsage) error {
+	err := s.event("message_delta", struct {
+		Type  string `json:"type"`
+		Delta struct {
+			StopReason   string  `json:"stop_reason"`
+			StopSequence *string `json:"stop_sequence"`
+		} `json:"delta"`
+		Usage anthropicUsage `json:"usage"`
+	}{Type: "message_delta", Delta: struct {
+		StopReason   string  `json:"stop_reason"`
+		StopSequence *string `json:"stop_sequence"`
+	}{StopReason: stop}, Usage: usage})
+	if err == nil {
+		err = s.event("message_stop", struct {
+			Type string `json:"type"`
+		}{"message_stop"})
+	}
+	return err
+}
+
+func (s *sseSink) fail(err *APIError) {
+	if !s.started {
+		writeFailure(s.w, err)
+		return
+	}
+	kind := err.Kind
+	if err.Status != 500 && err.Status != 529 {
+		kind = "invalid_request_error"
+	}
+	s.send("error", errorJSON(kind, err.Message))
+}
+
+type jsonSink struct {
+	w       http.ResponseWriter
+	id      string
+	model   string
+	content []any
+	kind    string
+	text    strings.Builder
+	sig     string
+}
+
+func (s *jsonSink) commit() error { return nil }
+func (s *jsonSink) ping() error   { return nil }
+func (s *jsonSink) wrote() bool   { return false }
+
+func (s *jsonSink) open(kind string) error {
+	s.kind, s.sig = kind, ""
+	s.text.Reset()
+	return nil
+}
+
+func (s *jsonSink) delta(_, text string) error {
 	s.text.WriteString(text)
 	return nil
 }
 
-func (s *gatewayResponse) writeTool(e Event) error {
-	var input map[string]json.RawMessage
-	if e.ToolID == "" || e.ToolName == "" || json.Unmarshal(e.Arguments, &input) != nil || input == nil {
-		return &APIError{502, "api_error", "Invalid tool call"}
-	}
-	if err := s.start(); err != nil {
-		return err
-	}
-	if err := s.closeText(); err != nil {
-		return err
-	}
-	s.reason = "tool_use"
-	tool := Object{"type": "tool_use", "name": e.ToolName, "id": e.ToolID, "input": Object{}}
-	if s.stream {
-		if err := s.send("content_block_start", Object{"index": s.index, "content_block": tool}); err != nil {
-			return err
-		}
-		if err := s.send("content_block_delta", Object{"index": s.index, "delta": Object{"type": "input_json_delta", "partial_json": string(e.Arguments)}}); err != nil {
-			return err
-		}
+func (s *jsonSink) signature(sig string) error {
+	s.sig = sig
+	return nil
+}
+
+func (s *jsonSink) close() error {
+	if s.kind == "thinking" {
+		s.content = append(s.content, thinkingBlock{"thinking", s.text.String(), s.sig})
 	} else {
-		tool["input"] = e.Arguments
-		s.content = append(s.content, tool)
+		s.content = append(s.content, textBlock{"text", s.text.String()})
 	}
-	return s.stopBlock()
+	return nil
 }
 
-func (s *gatewayResponse) finish() {
-	if s.start() != nil || s.closeText() != nil {
-		return
-	}
-	if !s.stream {
-		gatewayJSON(s.w, 200, s.message(s.reason))
-		return
-	}
-	if s.send("message_delta", Object{"delta": Object{"stop_reason": s.reason, "stop_sequence": nil}, "usage": s.usage()}) != nil {
-		return
-	}
-	s.send("message_stop", Object{})
+func (s *jsonSink) tool(id, name string, input json.RawMessage) error {
+	s.content = append(s.content, toolUseBlock{"tool_use", id, name, input})
+	return nil
 }
 
-func (s *gatewayResponse) generate(ctx context.Context, gen Generate, turn Turn, ticks <-chan time.Time) error {
-	if !s.stream {
-		return gen(ctx, turn, s.emit)
+func (s *jsonSink) finish(stop string, usage anthropicUsage) error {
+	content := s.content
+	if content == nil {
+		content = []any{}
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	events := make(chan Event)
-	done := make(chan error, 1)
-	go func() {
-		done <- gen(ctx, turn, func(e Event) error {
-			select {
-			case events <- e:
-				return nil
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		})
-	}()
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case err := <-done:
-			return err
-		case e := <-events:
-			if err := s.emit(e); err != nil {
-				return err
-			}
-		case <-ticks:
-			if err := s.start(); err != nil {
-				return err
-			}
-			if err := s.send("ping", Object{}); err != nil {
-				return err
-			}
-		}
-	}
+	writeJSON(s.w, http.StatusOK, encodeJSON(messageJSON{ID: s.id, Type: "message", Role: "assistant", Model: s.model, Content: content, StopReason: &stop, Usage: usage}))
+	return nil
+}
+
+func (s *jsonSink) fail(err *APIError) {
+	writeFailure(s.w, err)
 }

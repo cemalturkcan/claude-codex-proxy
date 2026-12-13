@@ -1,294 +1,453 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
-	"reflect"
+	"flag"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
 
-func translated(t *testing.T, raw string) Turn {
+const testAccount = "0123456789abcdef"
+
+func translateBody(t *testing.T, raw string, lite bool) (translation, error) {
 	t.Helper()
 	var req Request
 	if err := json.Unmarshal([]byte(raw), &req); err != nil {
 		t.Fatal(err)
 	}
-	turn, err := translate(context.Background(), req, func(context.Context, string, string) ([]Object, error) { return nil, nil })
+	if req.Model == "" {
+		req.Model = "gpt-6.3-astra"
+	}
+	return translate(context.Background(), req, testAccount, lite, func(context.Context, string, string) ([]Object, error) { return nil, nil })
+}
+
+func inputOf(t *testing.T, messages string) string {
+	t.Helper()
+	tr, err := translateBody(t, `{"messages":`+messages+`}`, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return turn
+	return string(encodeJSON(tr.Input))
 }
 
-func TestConversationOrder(t *testing.T) {
-	turn := translated(t, `{"messages":[{"role":"user","content":"first"},{"role":"assistant","content":[{"type":"thinking","thinking":"private","signature":"opaque"},{"type":"text","text":"answer"}]},{"role":"system","content":"reminder"},{"role":"user","content":"next"}]}`)
-	expected := []Object{
-		{"type": "message", "role": "user", "content": []Object{{"type": "input_text", "text": "first"}}},
-		{"type": "message", "role": "assistant", "content": []Object{{"type": "output_text", "text": "answer"}}},
-		{"type": "message", "role": "developer", "content": []Object{{"type": "input_text", "text": "reminder"}}},
-	}
-	if !reflect.DeepEqual(turn.History, expected) {
-		t.Fatalf("history: %#v", turn.History)
+func wantInput(t *testing.T, messages string, items ...string) {
+	t.Helper()
+	got := inputOf(t, messages)
+	want := "[" + strings.Join(items, ",") + "]"
+	if got != want {
+		t.Fatalf("input\n%s\nwant\n%s", got, want)
 	}
 }
 
-func TestToolPairs(t *testing.T) {
-	turn := translated(t, `{"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"A","name":"Read","input":{"path":"x"}},{"type":"tool_use","id":"B","name":"Find","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"B","content":[{"type":"tool_reference","tool_name":"Find"}]},{"type":"tool_result","tool_use_id":"A","content":"missing","is_error":true}]}]}`)
-	var ids []any
-	for _, item := range turn.History {
-		ids = append(ids, item["call_id"])
-	}
-	if !reflect.DeepEqual(ids, []any{"A", "B", "B", "A"}) {
-		t.Fatalf("tool call order %v", ids)
+const (
+	userHi    = `{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}`
+	readCall  = `{"type":"function_call","name":"Read","arguments":"{\"path\":\"a\"}","call_id":"A"}`
+	readUse   = `{"type":"tool_use","id":"A","name":"Read","input":{"path": "a"}}`
+	findCall  = `{"type":"function_call","name":"Find","arguments":"{}","call_id":"B"}`
+	findUse   = `{"type":"tool_use","id":"B","name":"Find","input":{}}`
+	gifBase64 = "R0lGODlhAQABAAAAACw="
+)
+
+func TestUserTextBlocksShareOneMessage(t *testing.T) {
+	wantInput(t, `[{"role":"user","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}]`,
+		`{"type":"message","role":"user","content":[{"type":"input_text","text":"a"},{"type":"input_text","text":"b"}]}`)
+}
+
+func TestStringAndOneBlockContentTranslateIdentically(t *testing.T) {
+	if inputOf(t, `[{"role":"user","content":"hi"}]`) != inputOf(t, `[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}]`) {
+		t.Fatal("string and block forms differ")
 	}
 }
 
-func TestImageInput(t *testing.T) {
-	turn := translated(t, `{"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"YWJj"}}]}]}`)
-	if !reflect.DeepEqual(turn.Input, []Object{{"type": "image", "url": "data:image/png;base64,YWJj"}}) {
-		t.Fatal(turn.Input)
+func TestUserBase64Image(t *testing.T) {
+	wantInput(t, `[{"role":"user","content":[{"type":"text","text":"see"},{"type":"image","source":{"type":"base64","media_type":"image/gif","data":"`+gifBase64+`"}}]}]`,
+		`{"type":"message","role":"user","content":[{"type":"input_text","text":"see"},{"type":"input_image","image_url":"data:image/gif;base64,`+gifBase64+`"}]}`)
+}
+
+func TestUserURLImageIsNoted(t *testing.T) {
+	wantInput(t, `[{"role":"user","content":[{"type":"image","source":{"type":"url","url":"https://example.invalid/a.png"}}]}]`,
+		`{"type":"message","role":"user","content":[{"type":"input_text","text":"[image at https://example.invalid/a.png not loaded]"}]}`)
+}
+
+func TestTextDocumentIsInputText(t *testing.T) {
+	wantInput(t, `[{"role":"user","content":[{"type":"document","source":{"type":"text","media_type":"text/plain","data":"doc body"}}]}]`,
+		`{"type":"message","role":"user","content":[{"type":"input_text","text":"doc body"}]}`)
+}
+
+func TestOtherDocumentIsNoted(t *testing.T) {
+	wantInput(t, `[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0="}}]}]`,
+		`{"type":"message","role":"user","content":[{"type":"input_text","text":"[document not available to Astra]"}]}`)
+}
+
+func TestAssistantTextPhases(t *testing.T) {
+	wantInput(t, `[{"role":"assistant","content":[{"type":"text","text":"one"},{"type":"text","text":"two"}]}]`,
+		`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"one"}],"phase":"commentary"}`,
+		`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"two"}],"phase":"final_answer"}`)
+}
+
+func TestAssistantTextBeforeToolUseIsCommentary(t *testing.T) {
+	wantInput(t, `[{"role":"assistant","content":[{"type":"text","text":"looking"},`+readUse+`]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"A","content":"x"}]}]`,
+		`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"looking"}],"phase":"commentary"}`,
+		readCall,
+		`{"type":"function_call_output","call_id":"A","output":"x"}`)
+}
+
+func TestAssistantTextAfterToolUseIsCommentary(t *testing.T) {
+	got := inputOf(t, `[{"role":"assistant","content":[`+readUse+`,{"type":"text","text":"after"}]}]`)
+	if !strings.Contains(got, `{"type":"message","role":"assistant","content":[{"type":"output_text","text":"after"}],"phase":"commentary"}`) {
+		t.Fatal(got)
 	}
 }
 
-func TestMediaFromMatchingToolOnly(t *testing.T) {
-	var req Request
-	if err := json.Unmarshal([]byte(`{"messages":[{"role":"assistant","content":[{"type":"tool_use","name":"mcp__astra-media__listen","id":"A","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"A","content":[{"type":"text","text":"marker"}]},{"type":"text","text":"marker"}]}]}`), &req); err != nil {
+func TestValidCarrierIsReplayedVerbatim(t *testing.T) {
+	item := `{"id":"rs_1","type":"reasoning","summary":[],"encrypted_content":"e"}`
+	sig := carrierSignature(testAccount, "gpt-6.3-astra", json.RawMessage(item))
+	wantInput(t, `[{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"`+sig+`"},{"type":"text","text":"ok"}]}]`,
+		item,
+		`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}],"phase":"final_answer"}`)
+}
+
+func TestCarrierForOtherAccountIsDropped(t *testing.T) {
+	sig := carrierSignature("ffffffffffffffff", "gpt-6.3-astra", json.RawMessage(`{"type":"reasoning"}`))
+	tr, _ := translateBody(t, `{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"x","signature":"`+sig+`"}]}]}`, true)
+	if len(tr.Input) != 0 || tr.Dropped != 1 {
+		t.Fatal(string(encodeJSON(tr.Input)))
+	}
+}
+
+func TestCarrierForOtherModelIsDropped(t *testing.T) {
+	sig := carrierSignature(testAccount, "gpt-other", json.RawMessage(`{"type":"reasoning"}`))
+	if got := inputOf(t, `[{"role":"assistant","content":[{"type":"thinking","thinking":"x","signature":"`+sig+`"}]}]`); got != "null" {
+		t.Fatal(got)
+	}
+}
+
+func TestCarrierWhoseItemIsNotReasoningIsDropped(t *testing.T) {
+	sig := carrierSignature(testAccount, "gpt-6.3-astra", json.RawMessage(`{"type":"message"}`))
+	if got := inputOf(t, `[{"role":"assistant","content":[{"type":"thinking","thinking":"x","signature":"`+sig+`"}]}]`); got != "null" {
+		t.Fatal(got)
+	}
+}
+
+func TestKeepaliveCarrierIsDropped(t *testing.T) {
+	if got := inputOf(t, `[{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"astra1.eyJ2IjoxLCJrIjoxfQ"}]}]`); got != "null" {
+		t.Fatal(got)
+	}
+}
+
+func TestOtherThinkingIsDropped(t *testing.T) {
+	if got := inputOf(t, `[{"role":"assistant","content":[{"type":"thinking","thinking":"x","signature":"EqQBCkgIAR"},{"type":"redacted_thinking","data":"abc"}]}]`); got != "null" {
+		t.Fatal(got)
+	}
+}
+
+func TestToolUseIsFunctionCallWithCompactedArguments(t *testing.T) {
+	wantInput(t, `[{"role":"assistant","content":[`+readUse+`]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"A","content":"x"}]}]`,
+		readCall, `{"type":"function_call_output","call_id":"A","output":"x"}`)
+}
+
+func TestToolResultTextOnlyIsString(t *testing.T) {
+	wantInput(t, `[{"role":"assistant","content":[`+readUse+`]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"A","content":[{"type":"text","text":"a"},{"type":"tool_reference","tool_name":"Grep"}]}]}]`,
+		readCall, `{"type":"function_call_output","call_id":"A","output":"a\nTool loaded: Grep"}`)
+}
+
+func TestToolResultWithImageIsList(t *testing.T) {
+	wantInput(t, `[{"role":"assistant","content":[`+readUse+`]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"A","content":[{"type":"text","text":"pic"},{"type":"image","source":{"type":"base64","media_type":"image/gif","data":"`+gifBase64+`"}}]}]}]`,
+		readCall, `{"type":"function_call_output","call_id":"A","output":[{"type":"input_text","text":"pic"},{"type":"input_image","image_url":"data:image/gif;base64,`+gifBase64+`"}]}`)
+}
+
+func TestToolResultErrorIsPrefixed(t *testing.T) {
+	wantInput(t, `[{"role":"assistant","content":[`+readUse+`]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"A","content":"missing","is_error":true}]}]`,
+		readCall, `{"type":"function_call_output","call_id":"A","output":"ERROR: missing"}`)
+}
+
+func TestEmptyToolResultIsNoOutput(t *testing.T) {
+	wantInput(t, `[{"role":"assistant","content":[`+readUse+`]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"A","content":[]}]}]`,
+		readCall, `{"type":"function_call_output","call_id":"A","output":"(no output)"}`)
+}
+
+func TestToolResultDocumentAndUnknownParts(t *testing.T) {
+	wantInput(t, `[{"role":"assistant","content":[`+readUse+`]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"A","content":[{"type":"document","source":{"type":"text","data":"d"}},{"type":"search_result","x":1}]}]}]`,
+		readCall, `{"type":"function_call_output","call_id":"A","output":"d\n[search_result omitted]"}`)
+}
+
+func TestUnansweredCallGetsInterruptedOutput(t *testing.T) {
+	wantInput(t, `[{"role":"assistant","content":[`+readUse+`]},{"role":"user","content":"stop"}]`,
+		readCall, `{"type":"function_call_output","call_id":"A","output":"(interrupted before a result)"}`,
+		`{"type":"message","role":"user","content":[{"type":"input_text","text":"stop"}]}`)
+}
+
+func TestOutputWithoutCallIsDropped(t *testing.T) {
+	wantInput(t, `[{"role":"user","content":[{"type":"tool_result","tool_use_id":"Z","content":"x"},{"type":"text","text":"hi"}]}]`, userHi)
+}
+
+func TestParallelCallsThenOutputsInCallOrder(t *testing.T) {
+	wantInput(t, `[{"role":"assistant","content":[`+readUse+`,`+findUse+`]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"B","content":"b"},{"type":"tool_result","tool_use_id":"A","content":"a"}]}]`,
+		readCall, findCall,
+		`{"type":"function_call_output","call_id":"A","output":"a"}`,
+		`{"type":"function_call_output","call_id":"B","output":"b"}`)
+}
+
+func TestServerToolUseWithWebSearchResult(t *testing.T) {
+	wantInput(t, `[{"role":"assistant","content":[{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{"query": "go"}},{"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[{"type":"web_search_result","title":"Go","url":"https://go.dev","encrypted_content":"secret"}]},{"type":"text","text":"done"}]}]`,
+		`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"[web_search {\"query\":\"go\"}]"}],"phase":"commentary"}`,
+		`{"type":"message","role":"user","content":[{"type":"input_text","text":"Go — https://go.dev"}]}`,
+		`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}],"phase":"final_answer"}`)
+}
+
+func TestServerWebFetchResult(t *testing.T) {
+	got := inputOf(t, `[{"role":"assistant","content":[{"type":"server_tool_use","id":"s","name":"web_fetch","input":{}},{"type":"web_fetch_tool_result","tool_use_id":"s","content":{"type":"web_fetch_result","url":"https://a.invalid","content":{"type":"document","source":{"type":"text","data":"page"}}}}]}]`)
+	if !strings.Contains(got, `"text":"https://a.invalid\npage"`) {
+		t.Fatal(got)
+	}
+}
+
+func TestServerCodeExecutionResult(t *testing.T) {
+	got := inputOf(t, `[{"role":"assistant","content":[{"type":"server_tool_use","id":"s","name":"bash_code_execution","input":{}},{"type":"bash_code_execution_tool_result","tool_use_id":"s","content":{"type":"bash_code_execution_result","stdout":"out","stderr":"err","return_code":2}}]}]`)
+	if !strings.Contains(got, `"text":"out\nerr\nreturn code 2"`) {
+		t.Fatal(got)
+	}
+}
+
+func TestServerToolSearchResult(t *testing.T) {
+	got := inputOf(t, `[{"role":"assistant","content":[{"type":"server_tool_use","id":"s","name":"tool_search_tool_regex","input":{}},{"type":"tool_search_tool_result","tool_use_id":"s","content":{"type":"tool_search_tool_search_result","tool_references":[{"type":"tool_reference","tool_name":"Grep"}]}}]}]`)
+	if !strings.Contains(got, `"text":"Grep"`) {
+		t.Fatal(got)
+	}
+}
+
+func TestOtherServerToolResultUsesTextFields(t *testing.T) {
+	got := inputOf(t, `[{"role":"assistant","content":[{"type":"server_tool_use","id":"s","name":"advisor","input":{}},{"type":"advisor_tool_result","tool_use_id":"s","content":{"type":"advisor_result","text":"advice"}}]}]`)
+	if !strings.Contains(got, `"text":"advice"`) {
+		t.Fatal(got)
+	}
+}
+
+func TestServerToolErrorUsesErrorCode(t *testing.T) {
+	got := inputOf(t, `[{"role":"assistant","content":[{"type":"server_tool_use","id":"s","name":"web_search","input":{}},{"type":"web_search_tool_result","tool_use_id":"s","content":{"type":"web_search_tool_result_error","error_code":"max_uses_exceeded"}}]}]`)
+	if !strings.Contains(got, `"text":"max_uses_exceeded"`) {
+		t.Fatal(got)
+	}
+}
+
+func TestServerToolResultWithoutTextIsOmitted(t *testing.T) {
+	got := inputOf(t, `[{"role":"assistant","content":[{"type":"server_tool_use","id":"s","name":"x","input":{}},{"type":"mystery_tool_result","tool_use_id":"s","content":{"type":"m","n":1}}]}]`)
+	if !strings.Contains(got, `"text":"[mystery_tool_result omitted]"`) {
+		t.Fatal(got)
+	}
+}
+
+func TestSystemRoleMessageIsDeveloper(t *testing.T) {
+	wantInput(t, `[{"role":"user","content":"hi"},{"role":"system","content":"reminder"},{"role":"system","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}]`,
+		userHi,
+		`{"type":"message","role":"developer","content":[{"type":"input_text","text":"reminder"}]}`,
+		`{"type":"message","role":"developer","content":[{"type":"input_text","text":"a"},{"type":"input_text","text":"b"}]}`)
+}
+
+func TestUnknownBlocksAreNoted(t *testing.T) {
+	wantInput(t, `[{"role":"user","content":[{"type":"novel","x":1}]},{"role":"assistant","content":[{"type":"novel2"}]}]`,
+		`{"type":"message","role":"user","content":[{"type":"input_text","text":"[novel block omitted]"}]}`,
+		`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"[novel2 block omitted]"}],"phase":"commentary"}`)
+}
+
+func TestRequestEndingInAssistantIsSentAsIs(t *testing.T) {
+	wantInput(t, `[{"role":"user","content":"hi"},{"role":"assistant","content":"partial"}]`,
+		userHi, `{"type":"message","role":"assistant","content":[{"type":"output_text","text":"partial"}],"phase":"final_answer"}`)
+}
+
+func TestSystemBillingAndIdentityBlocksAreDropped(t *testing.T) {
+	tr, err := translateBody(t, `{"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=1;"},{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude."},{"type":"text","text":"You are a Claude agent, built on Anthropic's Claude Agent SDK."},{"type":"text","text":"Rules."},{"type":"text","text":"More. You are Claude Code, Anthropic's official CLI for Claude."}],"messages":[{"role":"user","content":"hi"}]}`, true)
+	if err != nil || string(tr.Input[0]) != `{"type":"message","role":"developer","content":[{"type":"input_text","text":"Rules.\n\nMore. You are Claude Code, Anthropic's official CLI for Claude."}]}` {
+		t.Fatal(err, string(tr.Input[0]))
+	}
+}
+
+func TestSystemStringIsDeveloperMessage(t *testing.T) {
+	tr, _ := translateBody(t, `{"system":"Be brief.","messages":[{"role":"user","content":"hi"}]}`, true)
+	if string(tr.Input[0]) != `{"type":"message","role":"developer","content":[{"type":"input_text","text":"Be brief."}]}` {
+		t.Fatal(string(tr.Input[0]))
+	}
+}
+
+func TestEmptySystemPromptSendsNoDeveloperMessage(t *testing.T) {
+	tr, _ := translateBody(t, `{"system":[{"type":"text","text":"x-anthropic-billing-header: a"},{"type":"text","text":""}],"messages":[{"role":"user","content":"hi"}]}`, true)
+	if len(tr.Input) != 1 {
+		t.Fatal(string(encodeJSON(tr.Input)))
+	}
+}
+
+func TestServerToolsAndPlaceholderAreDropped(t *testing.T) {
+	tr, err := translateBody(t, `{"tools":[{"type":"advisor_20260301","name":"advisor"},{"name":"DeferredToolPlaceholder","defer_loading":true,"input_schema":{}},{"type":"custom","name":"Read","input_schema":{}},{"name":"Bash","input_schema":{}}],"messages":[{"role":"user","content":"hi"}]}`, true)
+	if err != nil || string(encodeJSON(tr.Tools)) != `[{"type":"function","name":"Read","description":"","strict":false,"parameters":{}},{"type":"function","name":"Bash","description":"","strict":false,"parameters":{}}]` {
+		t.Fatal(err, string(encodeJSON(tr.Tools)))
+	}
+}
+
+func TestToolSchemaBytesKeepKeyOrder(t *testing.T) {
+	tr, _ := translateBody(t, `{"tools":[{"name":"T","input_schema":{"z":1, "a":{"y":2,"b":3}}}],"messages":[{"role":"user","content":"hi"}]}`, true)
+	if !bytes.Contains(tr.Tools[0], []byte(`"parameters":{"z":1,"a":{"y":2,"b":3}}`)) {
+		t.Fatal(string(tr.Tools[0]))
+	}
+}
+
+func TestToolAdditionInSystemMessageIsAnnouncedThere(t *testing.T) {
+	tr, err := translateBody(t, `{"tools":[{"name":"Read","input_schema":{}},{"name":"Late","input_schema":{}}],"messages":[{"role":"user","content":"hi"},{"role":"system","content":[{"type":"text","text":"tools changed"},{"type":"tool_addition","tool":{"name":"Late","description":"l","input_schema":{"type":"object"}}}]},{"role":"user","content":"go"}]}`, true)
+	if err != nil {
 		t.Fatal(err)
 	}
-	var called []string
-	turn, err := translate(context.Background(), req, func(_ context.Context, name, marker string) ([]Object, error) {
-		called = append(called, name+" "+marker)
-		return []Object{{"type": "audio", "url": "data:audio/mpeg;base64,YQ=="}}, nil
+	want := `[` + userHi + `,{"type":"message","role":"developer","content":[{"type":"input_text","text":"tools changed"}]},{"type":"additional_tools","role":"developer","tools":[{"type":"namespace","name":"functions","description":"","tools":[{"type":"function","name":"Late","description":"l","strict":false,"parameters":{"type":"object"}}]}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"go"}]}]`
+	if string(encodeJSON(tr.Input)) != want || len(tr.Tools) != 1 {
+		t.Fatalf("%s\n%s", encodeJSON(tr.Input), encodeJSON(tr.Tools))
+	}
+}
+
+func TestDeferredToolIsAnnouncedAfterItsToolReference(t *testing.T) {
+	tr, err := translateBody(t, `{"tools":[{"name":"ToolSearch","input_schema":{}},{"name":"WebFetch","defer_loading":true,"input_schema":{}},{"name":"Grep","defer_loading":true,"input_schema":{}}],"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"tool_use","id":"A","name":"ToolSearch","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"A","content":[{"type":"tool_reference","tool_name":"Grep"},{"type":"tool_reference","tool_name":"WebFetch"}]}]}]}`, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := string(tr.Input[len(tr.Input)-1])
+	if last != `{"type":"additional_tools","role":"developer","tools":[{"type":"namespace","name":"functions","description":"","tools":[{"type":"function","name":"WebFetch","description":"","strict":false,"parameters":{}},{"type":"function","name":"Grep","description":"","strict":false,"parameters":{}}]}]}` || len(tr.Tools) != 1 {
+		t.Fatal(last)
+	}
+}
+
+func TestDeferredToolWithoutReferenceIsInHead(t *testing.T) {
+	tr, _ := translateBody(t, `{"tools":[{"name":"WebFetch","defer_loading":true,"input_schema":{}}],"messages":[{"role":"user","content":"hi"}]}`, true)
+	if len(tr.Tools) != 1 || len(tr.Input) != 1 {
+		t.Fatal(string(encodeJSON(tr)))
+	}
+}
+
+func TestClassicShapePutsLateToolsInTopLevelList(t *testing.T) {
+	tr, _ := translateBody(t, `{"tools":[{"name":"WebFetch","defer_loading":true,"input_schema":{}}],"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"A","content":[{"type":"tool_reference","tool_name":"WebFetch"}]}]}]}`, false)
+	if len(tr.Late) != 1 || len(tr.Input) != 0 {
+		t.Fatal(string(encodeJSON(tr)))
+	}
+}
+
+func TestMediaAttachmentFollowsToolOutputs(t *testing.T) {
+	var req Request
+	json.Unmarshal([]byte(`{"model":"gpt-6.3-astra","messages":[{"role":"assistant","content":[{"type":"tool_use","name":"mcp__astra-media__listen","id":"A","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"A","content":"astra-media:0123"},{"type":"text","text":"what is it"}]}]}`), &req)
+	tr, err := translate(context.Background(), req, testAccount, true, func(_ context.Context, name, marker string) ([]Object, error) {
+		return []Object{{"type": "audio", "url": "data:audio/mpeg;base64,AAAA"}}, nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(called, []string{"mcp__astra-media__listen marker"}) || len(turn.Input) != 2 || turn.Input[0]["type"] != "audio" {
-		t.Fatal(called, turn.Input)
+	want := `[{"type":"function_call","name":"mcp__astra-media__listen","arguments":"{}","call_id":"A"},{"type":"function_call_output","call_id":"A","output":"Media attached below."},{"type":"message","role":"user","content":[{"type":"input_audio","audio_url":"data:audio/mpeg;base64,AAAA"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"what is it"}]}]`
+	if string(encodeJSON(tr.Input)) != want {
+		t.Fatal(string(encodeJSON(tr.Input)))
 	}
 }
 
-func TestEffort(t *testing.T) {
-	turn := translated(t, `{"output_config":{"effort":"xhigh"},"messages":[{"role":"user","content":"x"}]}`)
-	if turn.Effort != "xhigh" {
-		t.Fatal(turn.Effort)
+func TestMediaMarkerInOrdinaryTextIsRedacted(t *testing.T) {
+	got := inputOf(t, `[{"role":"user","content":"see astra-media:00112233445566778899aabbccddeeff"}]`)
+	if strings.Contains(got, "astra-media:") {
+		t.Fatal(got)
 	}
 }
 
-func TestDeferredTools(t *testing.T) {
-	turn := translated(t, `{"tools":[{"name":"mcp__astra-media__watch","description":"watch","defer_loading":true,"input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"x"}]}`)
-	if !reflect.DeepEqual(turn.Tools, []Object{{"type": "function", "name": "client_mcp__astra-media__watch", "description": "watch", "deferLoading": false, "inputSchema": Object{"type": "object"}}}) {
-		t.Fatal(turn.Tools)
-	}
-}
+var update = flag.Bool("update", false, "rewrite golden files")
 
-func TestUnsupportedInput(t *testing.T) {
-	_, err := translate(context.Background(), Request{Messages: []Message{{Role: "user", Content: json.RawMessage(`[{"type":"document"}]`)}}}, nil)
-	if err == nil {
-		t.Fatal("expected a document error")
-	}
-}
-
-func TestAudioHistory(t *testing.T) {
-	var req Request
-	if err := json.Unmarshal([]byte(`{"messages":[{"role":"assistant","content":[{"type":"tool_use","name":"mcp__astra-media__listen","id":"A","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"A","content":"reference"}]},{"role":"assistant","content":"Ready."},{"role":"user","content":"What did you hear?"}]}`), &req); err != nil {
-		t.Fatal(err)
-	}
-	turn, err := translate(context.Background(), req, func(context.Context, string, string) ([]Object, error) {
-		return []Object{{"type": "audio", "url": "data:audio/mpeg;base64,YQ=="}}, nil
-	})
+func engineRequest(t *testing.T, name string) Request {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("testdata", "engine", name+".json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	expected := Object{"type": "message", "role": "user", "content": []Object{{"type": "input_audio", "audio_url": "data:audio/mpeg;base64,YQ=="}}}
-	if !reflect.DeepEqual(turn.History[2], expected) {
-		t.Fatal(turn.History)
-	}
-}
-
-func TestReservedClientToolNames(t *testing.T) {
-	turn := translated(t, `{"tools":[{"name":"mcp__astra-media__watch","input_schema":{"type":"object"}}],"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"test","name":"mcp__astra-media__watch","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"test","content":"unavailable","is_error":true}]}]}`)
-	if turn.History[0]["name"] != "client_mcp__astra-media__watch" || turn.Tools[0]["name"] != turn.History[0]["name"] {
-		t.Fatal(turn)
-	}
-}
-
-func TestClaudeSearchHistory(t *testing.T) {
-	turn := translated(t, `{"messages":[{"role":"assistant","content":[{"type":"server_tool_use","name":"web_search","id":"S","input":{}},{"type":"web_search_tool_result","tool_use_id":"S","content":[{"type":"web_search_result","url":"https://example.org","title":"Example","encrypted_content":"private"}]}]},{"role":"user","content":"next"}]}`)
-	if turn.History[1]["output"] != "Example https://example.org" {
-		t.Fatal(turn.History)
-	}
-}
-
-func TestLateToolAddition(t *testing.T) {
-	turn := translated(t, `{"messages":[{"role":"system","content":[{"type":"tool_addition","tool":{"name":"mcp__extra__read","input_schema":{"type":"object"}}}]},{"role":"user","content":"Use read"}]}`)
-	if len(turn.Tools) != 1 || turn.Tools[0]["name"] != "client_mcp__extra__read" {
-		t.Fatal(turn.Tools)
-	}
-}
-
-func TestRemoteImageError(t *testing.T) {
-	_, err := translate(t.Context(), Request{Messages: []Message{{Role: "user", Content: json.RawMessage(`[{"type":"image","source":{"type":"url","url":"https://example.com/file.png"}}]`)}}}, nil)
-	if _, ok := err.(*APIError); !ok {
+	var req Request
+	if err := json.Unmarshal(data, &req); err != nil {
 		t.Fatal(err)
 	}
+	return req
 }
 
-func TestMediaToolsAreImmediatelyAvailable(t *testing.T) {
-	turn := translated(t, `{"tools":[{"name":"Bash","input_schema":{"type":"object"}},{"name":"mcp__astra-media__watch","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"Inspect the video"}]}`)
-	if turn.Tools[0]["name"] != "client_mcp__astra-media__watch" || turn.Tools[0]["deferLoading"] != false {
-		t.Fatal(turn.Tools)
+func engineInput(t *testing.T, name string) []json.RawMessage {
+	t.Helper()
+	tr, err := translate(context.Background(), engineRequest(t, name), testAccount, true, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
+	return tr.Input
 }
 
-func TestREPLMedia(t *testing.T) {
-	for _, test := range []struct {
-		name, script string
-		want         int
-	}{
-		{"called media", "self.log(await globalThis[\"mcp__astra-media__listen\"]({path:\"recording.mp3\"}))", 1},
-		{"other code", "self.log(await Read({file_path:\"recording.txt\"}))", 0},
-		{"different tool", "self.log(await globalThis[\"mcp__astra-media__watch\"]({path:\"movie.mp4\"}))", 0},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			path := mediaFixture(t, "voice.mp3", "-f", "lavfi", "-i", "sine=duration=0.5")
-			marker, failed := mediaRequest(t, "listen", path)
-			if failed {
-				t.Fatal("listen failed")
-			}
-			req := replRequest(t, test.script, "<log>"+marker+"</log>")
-			turn, err := translate(t.Context(), req, expandMedia)
+func TestGoldenTranslations(t *testing.T) {
+	for _, name := range []string{"plain-12", "plain-13", "plain-1027", "plain-1028", "repl-12", "repl-13", "toolsearch-2", "model-switch", "thread-create", "non-stream", "advisor-tool", "fork-tool-result"} {
+		t.Run(name, func(t *testing.T) {
+			req := engineRequest(t, name)
+			tr, err := translate(context.Background(), req, testAccount, true, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			count := 0
-			for _, part := range turn.Input {
-				if part["type"] == "audio" {
-					count++
-				}
+			got := requestBody(req.Model, modelShape{Slug: req.Model, Lite: true, Summary: true, Verbosity: "low"}, tr, tr.Input, "00000000-0000-5000-8000-000000000000")
+			var pretty bytes.Buffer
+			json.Indent(&pretty, got, "", " ")
+			path := filepath.Join("testdata", "golden", name+".json")
+			if *update {
+				os.MkdirAll(filepath.Dir(path), 0o755)
+				os.WriteFile(path, pretty.Bytes(), 0o644)
 			}
-			if count != test.want {
-				t.Fatalf("got %d audio inputs", count)
+			want, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(pretty.Bytes(), want) {
+				t.Fatalf("golden %s differs", name)
 			}
 		})
 	}
 }
 
-const listenREPL = `self.log(await globalThis["mcp__astra-media__listen"]({path:"recording.mp3"}))`
-const watchREPL = `self.log(await globalThis['mcp__astra-media__watch']({path:"video.mp4"}))`
-
-func replRequest(t *testing.T, code, logs string) Request {
-	t.Helper()
-	call, err := json.Marshal([]Object{{"type": "tool_use", "name": "REPL", "id": "call", "input": Object{"code": code}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	output, err := json.Marshal([]Object{{"type": "tool_result", "tool_use_id": "call", "content": "<repl-output>\n" + logs + "\n<result/>\n</repl-output>"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return Request{Messages: []Message{{"assistant", call}, {"user", output}}}
-}
-
-func TestExpiredREPLMedia(t *testing.T) {
-	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
-	for _, marker := range []string{mediaPrefix + strings.Repeat("0", 32), mediaPrefix + "incomplete"} {
-		req := replRequest(t, listenREPL, "<log>"+marker+"</log>")
-		_, err := translate(t.Context(), req, expandMedia)
-		failure, ok := err.(*APIError)
-		if !ok || failure.Status != 400 || !strings.Contains(failure.Message, "expired") || strings.Contains(failure.Message, marker) {
-			t.Fatal("expected actionable expired media error")
-		}
+func TestConsecutiveStepsKeepInputPrefix(t *testing.T) {
+	for _, pair := range [][2]string{{"plain-1027", "plain-1028"}, {"repl-12", "repl-13"}, {"plain-12", "plain-13"}} {
+		t.Run(pair[0], func(t *testing.T) {
+			before, after := engineInput(t, pair[0]), engineInput(t, pair[1])
+			if len(after) <= len(before) {
+				t.Fatalf("step %s has %d items, step %s %d", pair[1], len(after), pair[0], len(before))
+			}
+			for i := range before {
+				if !bytes.Equal(before[i], after[i]) {
+					t.Fatalf("item %d differs:\n%s\n%s", i, before[i], after[i])
+				}
+			}
+		})
 	}
 }
 
-func TestHistoricalREPLMedia(t *testing.T) {
-	path := mediaFixture(t, "tone.mp3", "-f", "lavfi", "-i", "sine=duration=0.5")
-	marker, failed := mediaRequest(t, "listen", path)
-	if failed {
-		t.Fatal("listen failed")
-	}
-	req := replRequest(t, listenREPL+";"+watchREPL, "<log>"+marker+"</log>\n<log>"+mediaPrefix+strings.Repeat("0", 32)+"</log>")
-	req.Messages = append(req.Messages, Message{"assistant", json.RawMessage(`"Ready."`)}, Message{"user", json.RawMessage(`"Next."`)})
-	turn, err := translate(t.Context(), req, expandMedia)
-	if err != nil {
-		t.Fatal(err)
-	}
-	text := turn.History[1]["output"].([]Object)[0]["text"].(string)
-	if strings.Contains(text, mediaPrefix) || !strings.Contains(text, "Previous attachment unavailable.") || turn.History[2]["content"].([]Object)[0]["type"] != "input_audio" {
-		t.Fatal("missing mixed historical attachments")
+func TestGoldenToolSearchAnnouncesWebFetchAfterReference(t *testing.T) {
+	input := engineInput(t, "toolsearch-2")
+	last := string(input[len(input)-1])
+	if !strings.HasPrefix(last, `{"type":"additional_tools"`) || !strings.Contains(last, `"name":"WebFetch"`) {
+		t.Fatal(last)
 	}
 }
 
-func TestUnrelatedToolsCannotForwardMedia(t *testing.T) {
-	path := mediaFixture(t, "tone.mp3", "-f", "lavfi", "-i", "sine=duration=0.5")
-	marker, failed := mediaRequest(t, "listen", path)
-	if failed {
-		t.Fatal("listen failed")
+func TestEngineTestdataIsScrubbed(t *testing.T) {
+	account := regexp.MustCompile(`account_uuid\\?":\\?"([^"\\]*)`)
+	files, _ := filepath.Glob(filepath.Join("testdata", "*", "*.json"))
+	if len(files) == 0 {
+		t.Fatal("no testdata")
 	}
-	for _, test := range []struct {
-		name, code string
-		failed     bool
-	}{
-		{"Read", "", false},
-		{"REPL", `self.log(await Read({file_path:"mcp__astra-media__listen"}))`, false},
-		{"REPL", "// " + listenREPL + "\nself.log(await Read({file_path:'text'}))", false},
-		{"REPL", "self.log('" + listenREPL + "')", false},
-		{"REPL", watchREPL, false},
-		{"REPL", listenREPL, true},
-	} {
-		input, _ := json.Marshal(Object{"code": test.code})
-		content, _ := json.Marshal("<repl-output><log>" + marker + "</log></repl-output>")
-		output, media, err := toolResult(t.Context(), block{Content: content, IsError: test.failed}, block{Name: test.name, Input: input}, true, expandMedia)
-		if err != nil || len(media) != 0 || strings.Contains(output[len(output)-1]["text"].(string), mediaPrefix) {
-			t.Errorf("%s leaked or expanded an unrelated marker", test.name)
-		}
-	}
-}
-
-func TestMultipleREPLAttachments(t *testing.T) {
-	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
-	audio, err := markMedia(t.Context(), "listen", mediaFixture(t, "tone.mp3", "-f", "lavfi", "-i", "sine=duration=0.5"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	video, err := markMedia(t.Context(), "watch", mediaFixture(t, "video.mp4", "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=10:duration=0.5", "-c:v", "mpeg4"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, logs := range []string{
-		"<log>" + video + "</log>\n<log>" + audio + "</log>",
-		"<log>" + video + "\n" + audio + "</log>",
-		"<log>[\"" + video + "\",\"" + audio + "\"]</log>",
-	} {
-		req := replRequest(t, listenREPL+";"+watchREPL, logs)
-		turn, err := translate(t.Context(), req, expandMedia)
+	for _, file := range files {
+		data, err := os.ReadFile(file)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(turn.Input) < 3 || turn.Input[0]["type"] != "text" || turn.Input[1]["type"] != "image" || turn.Input[len(turn.Input)-1]["type"] != "audio" {
-			t.Fatal("missing or reordered attachments")
+		for _, leak := range []string{"@", "/home/"} {
+			if bytes.Contains(data, []byte(leak)) {
+				t.Errorf("%s contains %q", file, leak)
+			}
 		}
-		if estimateTokens(req, 0) < 515 {
-			t.Fatal("missing attachment token estimate")
+		for _, m := range account.FindAllSubmatch(data, -1) {
+			if string(m[1]) != "ACCOUNT-UUID" && string(m[1]) != "" {
+				t.Errorf("%s contains an account_uuid value", file)
+			}
 		}
-	}
-}
-
-func TestREPLAssignedMediaToolWithCaption(t *testing.T) {
-	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
-	marker, err := markMedia(t.Context(), "listen", mediaFixture(t, "sample.mp3", "-f", "lavfi", "-i", "sine=duration=0.5"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	script := `const listen = globalThis["mcp__astra-media__listen"]; self.log("Voice sample", await listen({path:"sample.mp3"}))`
-	req := replRequest(t, script, "<log>Voice sample "+marker+"</log>")
-	turn, err := translate(t.Context(), req, expandMedia)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(turn.Input) != 1 || turn.Input[0]["type"] != "audio" {
-		t.Fatal("missing audio in captioned output")
 	}
 }

@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -20,5 +23,110 @@ func TestMCPCommandListsMediaTools(t *testing.T) {
 	tools := response.Result.Tools
 	if len(tools) != 2 || tools[0].Name != "listen" || tools[1].Name != "watch" {
 		t.Fatal(tools)
+	}
+}
+
+func TestVersionPrintsBuildCommit(t *testing.T) {
+	var output bytes.Buffer
+	if err := run([]string{"--version"}, nil, &output); err != nil || output.String() != "dev\n" {
+		t.Fatal(err, output.String())
+	}
+}
+
+func TestDefaultSocketPathIsInRuntimeDir(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", "/run/user/1000")
+	t.Setenv("ASTRA_GATEWAY_SOCKET", "")
+	path, own, err := socketPath()
+	if err != nil || path != "/run/user/1000/claude-codex-proxy/gateway.sock" || !own {
+		t.Fatal(path, own, err)
+	}
+}
+
+func TestSocketPathOverride(t *testing.T) {
+	t.Setenv("ASTRA_GATEWAY_SOCKET", "/tmp/x/g.sock")
+	path, own, err := socketPath()
+	if err != nil || path != "/tmp/x/g.sock" || own {
+		t.Fatal(path, own, err)
+	}
+}
+
+func TestSocketPathNeedsRuntimeDir(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", "")
+	t.Setenv("ASTRA_GATEWAY_SOCKET", "")
+	if _, _, err := socketPath(); err == nil {
+		t.Fatal("expected error")
+	}
+}
+
+func socketTestDir(t *testing.T) string {
+	dir, err := os.MkdirTemp("", "ccp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return dir
+}
+
+func TestListenCreatesPrivateDirAndSocket(t *testing.T) {
+	path := filepath.Join(socketTestDir(t), "claude-codex-proxy", "gateway.sock")
+	ln, err := listenSocket(path, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	dir, _ := os.Stat(filepath.Dir(path))
+	sock, _ := os.Stat(path)
+	if dir.Mode().Perm() != 0o700 || sock.Mode().Perm() != 0o600 || sock.Mode()&os.ModeSocket == 0 {
+		t.Fatal(dir.Mode(), sock.Mode())
+	}
+}
+
+func TestListenRefusesWhenAnotherInstanceRuns(t *testing.T) {
+	path := filepath.Join(socketTestDir(t), "g.sock")
+	ln, err := listenSocket(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if _, err := listenSocket(path, false); err == nil {
+		t.Fatal("second instance started")
+	}
+}
+
+func TestListenReplacesStaleSocket(t *testing.T) {
+	path := filepath.Join(socketTestDir(t), "g.sock")
+	stale, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale.(*net.UnixListener).SetUnlinkOnClose(false)
+	stale.Close()
+	ln, err := listenSocket(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln.Close()
+}
+
+func TestListenRefusesOtherFileType(t *testing.T) {
+	path := filepath.Join(socketTestDir(t), "g.sock")
+	os.WriteFile(path, []byte("x"), 0o600)
+	if _, err := listenSocket(path, false); err == nil {
+		t.Fatal("regular file replaced")
+	}
+	if data, _ := os.ReadFile(path); string(data) != "x" {
+		t.Fatal("file changed")
+	}
+}
+
+func TestBackendURLSeamNeedsLivecheck(t *testing.T) {
+	t.Setenv("ASTRA_BACKEND_URL", "http://127.0.0.1:9/codex")
+	t.Setenv("ASTRA_LIVECHECK", "")
+	if backendBaseURL() != codexBaseURL {
+		t.Fatal(backendBaseURL())
+	}
+	t.Setenv("ASTRA_LIVECHECK", "1")
+	if backendBaseURL() != "http://127.0.0.1:9/codex" {
+		t.Fatal(backendBaseURL())
 	}
 }

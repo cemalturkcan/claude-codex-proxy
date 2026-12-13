@@ -1,11 +1,9 @@
 package main
 
 import (
-	"context"
+	"bytes"
 	"encoding/json"
 )
-
-const astra = "gpt-6.3-astra"
 
 type Object = map[string]any
 
@@ -14,11 +12,10 @@ type Request struct {
 	System       json.RawMessage `json:"system"`
 	Messages     []Message       `json:"messages"`
 	Tools        []Tool          `json:"tools"`
-	ToolChoice   Object          `json:"tool_choice"`
-	OutputConfig Object          `json:"output_config"`
-	Thinking     Object          `json:"thinking"`
-	MaxTokens    int             `json:"max_tokens"`
+	ToolChoice   *ToolChoice     `json:"tool_choice"`
+	OutputConfig OutputConfig    `json:"output_config"`
 	Stream       bool            `json:"stream"`
+	Thread       *Thread         `json:"thread"`
 }
 
 type Message struct {
@@ -27,30 +24,28 @@ type Message struct {
 }
 
 type Tool struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	Schema      Object `json:"input_schema"`
+	Type         string          `json:"type"`
+	Name         string          `json:"name"`
+	Description  string          `json:"description"`
+	Schema       json.RawMessage `json:"input_schema"`
+	DeferLoading bool            `json:"defer_loading"`
 }
 
-type Turn struct {
-	Instructions string
-	History      []Object
-	Input        []Object
-	Tools        []Object
-	Effort       string
-	OutputSchema Object
+type ToolChoice struct {
+	Type string `json:"type"`
 }
 
-type Event struct {
-	Text         string
-	ToolID       string
-	ToolName     string
-	Arguments    json.RawMessage
-	InputTokens  int
-	OutputTokens int
+type OutputConfig struct {
+	Effort json.RawMessage `json:"effort"`
+	Format *struct {
+		Type   string          `json:"type"`
+		Schema json.RawMessage `json:"schema"`
+	} `json:"format"`
 }
 
-type Generate func(context.Context, Turn, func(Event) error) error
+type Thread struct {
+	Type string `json:"type"`
+}
 
 type APIError struct {
 	Status  int
@@ -59,3 +54,21 @@ type APIError struct {
 }
 
 func (e *APIError) Error() string { return e.Message }
+
+func encodeJSON(v any) []byte {
+	var buf bytes.Buffer
+	encoder := json.NewEncoder(&buf)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(v); err != nil {
+		panic(err)
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+}
+
+func compactJSON(raw json.RawMessage) (json.RawMessage, bool) {
+	var buf bytes.Buffer
+	if json.Compact(&buf, raw) != nil {
+		return nil, false
+	}
+	return buf.Bytes(), true
+}

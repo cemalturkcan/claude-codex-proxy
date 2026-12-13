@@ -28,6 +28,10 @@ func estimateTokens(req Request, size int) int {
 				} else {
 					media += 1024
 				}
+			case "thinking":
+				if strings.HasPrefix(b.Signature, carrierPrefix) {
+					size -= len(b.Signature)
+				}
 			case "tool_use":
 				calls[b.ID] = b
 			case "tool_result":
@@ -54,5 +58,5 @@ func estimateTokens(req Request, size int) int {
 	for _, m := range req.Messages {
 		inspect(m.Content, block{})
 	}
-	return (size+3)/4 + media
+	return (max(size, 0)+3)/4 + media
 }

@@ -2,367 +2,660 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
-	"reflect"
+	"regexp"
+	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
-func gatewayRequest(method, path, body string) *http.Request {
-	r := httptest.NewRequest(method, "http://127.0.0.1:8181"+path, strings.NewReader(body))
-	r.RemoteAddr = "127.0.0.1:55667"
-	return r
-}
+func itoa(n int) string { return strconv.Itoa(n) }
 
-func testGateway(t *testing.T, upstream http.Handler, gen Generate) http.Handler {
+func estimateBody(t *testing.T, body string) int {
 	t.Helper()
-	if upstream == nil {
-		upstream = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			t.Error("unexpected forwarding")
-			w.WriteHeader(http.StatusTeapot)
-		})
-	}
-	server := httptest.NewServer(upstream)
-	t.Cleanup(server.Close)
-	u, err := url.Parse(server.URL)
-	if err != nil {
+	var req Request
+	if err := json.Unmarshal([]byte(body), &req); err != nil {
 		t.Fatal(err)
 	}
-	return gateway(u, func(ctx context.Context, r Request) (Turn, error) { return Turn{Instructions: r.Model}, nil }, gen)
+	return estimateTokens(req, len(body))
 }
 
-func TestGatewayForwardsClaudeMessagesIntact(t *testing.T) {
-	const body = " { \"model\":\"claude-opus-5-5\", \"unrecognized\": true }\n"
-	const path = "/v1/messages?beta=true"
-	h := testGateway(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, err := io.ReadAll(r.Body)
-		if err != nil || string(b) != body || r.RequestURI != path || r.Header.Get("anthropic-beta") != "example" {
-			t.Error("upstream received a changed request")
-		}
-		w.Header().Set("Request-Id", "upstream-id")
-		w.WriteHeader(http.StatusTooManyRequests)
-		io.WriteString(w, "busy")
-	}), nil)
-	r := gatewayRequest("POST", path, body)
-	r.Header.Set("anthropic-beta", "example")
+var okText = sse(itemDone(0, backendMessage("msg_1", "ok")), completedEvent(""))
+
+func TestUnknownRouteIsNotFound(t *testing.T) {
+	env := newTestEnv(t)
+	wantFailure(t, env.post(t, "/v1/models", ""), 404, "not_found_error", "Not found.")
+}
+
+func TestGetOnMessagesIsNotFound(t *testing.T) {
+	env := newTestEnv(t)
 	w := httptest.NewRecorder()
-	h.ServeHTTP(w, r)
-	if w.Code != 429 || w.Body.String() != "busy" || w.Header().Get("Request-Id") != "upstream-id" {
-		t.Fatal("upstream response was changed")
+	env.gateway.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://astra.local/v1/messages", nil))
+	wantFailure(t, w, 404, "not_found_error", "Not found.")
+}
+
+func TestMessagesRouteAcceptsQueryString(t *testing.T) {
+	env := newTestEnv(t, okText)
+	if w := env.post(t, "/v1/messages?beta=true", plainRequest); w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
 	}
 }
 
-func TestGatewayForwardsOtherClaudePaths(t *testing.T) {
-	h := testGateway(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, r.RequestURI) }), nil)
-	for _, path := range []string{"/v1/models/claude-opus-5-5", "/v1/files?limit=1"} {
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, gatewayRequest("GET", path, ""))
-		if w.Body.String() != path {
-			t.Errorf("path %s did not reach upstream", path)
-		}
+func TestCountTokensAnswersEstimateWithoutBackend(t *testing.T) {
+	env := newTestEnv(t)
+	w := env.post(t, "/v1/messages/count_tokens?beta=true", plainRequest)
+	if w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"input_tokens":`+itoa(estimateBody(t, plainRequest))+`}` || len(env.codex.requests) != 0 {
+		t.Fatal(w.Code, w.Body.String())
 	}
 }
 
-func TestGatewayRejectsNonLocalRequests(t *testing.T) {
-	h := testGateway(t, nil, nil)
-	for name, change := range map[string]func(*http.Request){
-		"browser": func(r *http.Request) { r.Header.Set("Origin", "null") },
-		"remote":  func(r *http.Request) { r.RemoteAddr = "192.0.2.1:2345" },
-		"host":    func(r *http.Request) { r.Host = "example.org:8181" },
-	} {
-		t.Run(name, func(t *testing.T) {
-			r := gatewayRequest("GET", "/v1/models", "")
-			change(r)
-			w := httptest.NewRecorder()
-			h.ServeHTTP(w, r)
-			if w.Code != 403 {
-				t.Fatalf("got %d", w.Code)
-			}
-		})
+func TestThreadContinueIsThreadNotFound(t *testing.T) {
+	env := newTestEnv(t)
+	w := env.post(t, "/v1/messages", `{"model":"gpt-6.3-astra","stream":true,"thread":{"type":"continue","previous_message_id":"msg_1"},"messages":[{"role":"user","content":"two"}]}`)
+	want := "{\"type\":\"error\",\"error\":{\"type\":\"not_found_error\",\"message\":\"No thread state was found for the requested `previous_message_id`. Replay the full conversation with `thread: {\\\"type\\\": \\\"create\\\"}` to start a new Thread.\",\"details\":{\"error_code\":\"thread_not_found\"}}}"
+	if w.Code != 404 || strings.TrimSpace(w.Body.String()) != want || len(env.codex.requests) != 0 {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
 	}
 }
 
-func TestGatewayListsAstra(t *testing.T) {
-	h := testGateway(t, nil, nil)
-	for _, path := range []string{"/v1/models?limit=1000", "/v1/models/" + astra} {
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, gatewayRequest("GET", path, ""))
-		var model struct {
-			ID   string
-			Data []struct{ ID string }
-		}
-		if err := json.Unmarshal(w.Body.Bytes(), &model); err != nil {
-			t.Fatal(err)
-		}
-		if strings.Contains(path, "?") {
-			if len(model.Data) != 1 {
-				t.Fatal("expected one model")
-			}
-			model.ID = model.Data[0].ID
-		}
-		if model.ID != astra {
-			t.Errorf("model = %q", model.ID)
-		}
+func TestThreadCreateIsAFullRequest(t *testing.T) {
+	env := newTestEnv(t, okText)
+	if w := env.post(t, "/v1/messages", `{"model":"gpt-6.3-astra","stream":true,"thread":{"type":"create"},"messages":[{"role":"user","content":"one"}]}`); w.Code != 200 || len(env.codex.posts()) != 1 {
+		t.Fatal(w.Code, w.Body.String())
 	}
 }
 
-func TestGatewayRejectsUnknownModel(t *testing.T) {
-	h := testGateway(t, nil, nil)
-	for _, path := range []string{"/v1/messages", "/v1/messages/", "/v1/messages/count_tokens"} {
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, gatewayRequest("POST", path, `{"model":"gpt-unknown"}`))
-		if w.Code != 404 {
-			t.Errorf("%s got %d", path, w.Code)
-		}
-	}
-}
-
-func TestGatewayCountTokens(t *testing.T) {
-	h := testGateway(t, nil, nil)
+func TestGzipBodyIsDecoded(t *testing.T) {
+	env := newTestEnv(t, okText)
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	zw.Write([]byte(plainRequest))
+	zw.Close()
+	r := httptest.NewRequest(http.MethodPost, "http://astra.local/v1/messages", &buf)
+	r.Header.Set("Content-Encoding", "gzip")
 	w := httptest.NewRecorder()
-	body := `{"model":"` + astra + `","messages":[{"role":"user","content":"test"}]}`
-	h.ServeHTTP(w, gatewayRequest("POST", "/v1/messages/count_tokens", body))
-	var count struct {
-		Input int `json:"input_tokens"`
-	}
-	if err := json.Unmarshal(w.Body.Bytes(), &count); err != nil {
-		t.Fatal(err)
-	}
-	if count.Input != (len(body)+3)/4 {
-		t.Fatalf("got %d", count.Input)
+	env.gateway.ServeHTTP(w, r)
+	if w.Code != 200 || len(env.codex.posts()) != 1 {
+		t.Fatal(w.Code, w.Body.String())
 	}
 }
 
-func runAstra(t *testing.T, stream bool, events []Event, final error) *httptest.ResponseRecorder {
-	t.Helper()
-	h := testGateway(t, nil, func(ctx context.Context, turn Turn, emit func(Event) error) error {
-		if turn.Instructions != astra {
-			t.Fatal("wrong translated turn")
+func TestTrailingWhitespacePaddingIsAccepted(t *testing.T) {
+	env := newTestEnv(t, okText)
+	padded := plainRequest + strings.Repeat(" \t", 90)
+	if w := env.post(t, "/v1/messages", padded); w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+}
+
+func TestInvalidBodyIsBadRequest(t *testing.T) {
+	env := newTestEnv(t)
+	wantFailure(t, env.post(t, "/v1/messages", `{"model":`), 400, "invalid_request_error", "Invalid Messages request body.")
+}
+
+func TestResponseHeaders(t *testing.T) {
+	env := newTestEnv(t, okText)
+	w := env.post(t, "/v1/messages", plainRequest)
+	if w.Header().Get("request-id") != "req_TEST1" || w.Header().Get("x-astra-version") != version || w.Header().Get("x-astra-account") != env.account() || w.Header().Get("Content-Type") != "text/event-stream" {
+		t.Fatal(w.Header())
+	}
+}
+
+func TestGeneratedIDsAreBase62(t *testing.T) {
+	id := randomID("msg_")
+	if !regexp.MustCompile(`^msg_[0-9A-Za-z]{24}$`).MatchString(id) || id == randomID("msg_") {
+		t.Fatal(id)
+	}
+}
+
+func TestBackendRequestHeaders(t *testing.T) {
+	env := newTestEnv(t, okText)
+	env.post(t, "/v1/messages", plainRequest, "x-astra-cache-key", "s1", "x-astra-loop-key", "s1/a1")
+	h := env.codex.posts()[0].Header
+	want := map[string]string{
+		"Authorization":                          "Bearer " + env.login.Access,
+		"Chatgpt-Account-Id":                     env.login.AccountID,
+		"Originator":                             "codex_cli_rs",
+		"Version":                                "0.177.4",
+		"Accept":                                 "text/event-stream",
+		"Content-Type":                           "application/json",
+		"Session-Id":                             uuidV5("s1"),
+		"Thread-Id":                              uuidV5("s1/a1"),
+		"X-Client-Request-Id":                    uuidV5("s1/a1"),
+		"X-Openai-Internal-Codex-Responses-Lite": "true",
+	}
+	for name, value := range want {
+		if h.Get(name) != value {
+			t.Errorf("%s = %q, want %q", name, h.Get(name), value)
 		}
-		for _, e := range events {
-			if err := emit(e); err != nil {
-				return err
-			}
+	}
+	if !regexp.MustCompile(`^codex_cli_rs/0\.177\.4 \(Linux [^;]+; (x86_64|aarch64)\) unknown$`).MatchString(h.Get("User-Agent")) {
+		t.Errorf("User-Agent %q", h.Get("User-Agent"))
+	}
+	for name := range h {
+		if strings.HasPrefix(strings.ToLower(name), "x-codex") || name == "X-Openai-Fedramp" {
+			t.Errorf("unexpected header %s", name)
 		}
-		return final
+	}
+}
+
+func TestFedrampAccountSendsFedrampHeader(t *testing.T) {
+	env := newTestEnv(t, okText)
+	l := env.login
+	l.Fedramp = true
+	l.ID = l.idToken(t)
+	writeAuthFile(t, env.auth.path, l.document())
+	env.post(t, "/v1/messages", plainRequest)
+	if env.codex.posts()[0].Header.Get("X-Openai-Fedramp") != "true" {
+		t.Fatal("missing fedramp header")
+	}
+}
+
+func TestCacheKeyMapsToSessionIDAndPromptCacheKey(t *testing.T) {
+	env := newTestEnv(t, okText)
+	env.post(t, "/v1/messages", plainRequest, "x-astra-cache-key", "sess", "x-astra-loop-key", "sess")
+	var body struct {
+		Key string `json:"prompt_cache_key"`
+	}
+	json.Unmarshal(env.codex.posts()[0].Body, &body)
+	if body.Key != uuidV5("sess") || env.codex.posts()[0].Header.Get("Session-Id") != uuidV5("sess") {
+		t.Fatal(body.Key)
+	}
+}
+
+func TestForkSharesCacheIDWithOwnThreadID(t *testing.T) {
+	env := newTestEnv(t, okText, okText)
+	env.post(t, "/v1/messages", plainRequest, "x-astra-cache-key", "sess", "x-astra-loop-key", "sess")
+	env.post(t, "/v1/messages", plainRequest, "x-astra-cache-key", "sess", "x-astra-loop-key", "sess/fork1")
+	a, b := env.codex.posts()[0].Header, env.codex.posts()[1].Header
+	if a.Get("Session-Id") != b.Get("Session-Id") || a.Get("Thread-Id") == b.Get("Thread-Id") {
+		t.Fatal(a, b)
+	}
+}
+
+func TestMissingKeysUseOneRandomUUIDForBoth(t *testing.T) {
+	env := newTestEnv(t, okText, okText)
+	env.post(t, "/v1/messages", plainRequest)
+	env.post(t, "/v1/messages", plainRequest)
+	a, b := env.codex.posts()[0].Header, env.codex.posts()[1].Header
+	uuid := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+	if !uuid.MatchString(a.Get("Session-Id")) || a.Get("Session-Id") != a.Get("Thread-Id") || a.Get("Session-Id") == b.Get("Session-Id") {
+		t.Fatal(a, b)
+	}
+}
+
+func TestUUIDv5MatchesRFCExample(t *testing.T) {
+	if got := uuidFrom([16]byte{0x6b, 0xa7, 0xb8, 0x10, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8}, "www.example.com"); got != "2ed6657d-e927-568b-95e1-2665a8aea6a2" {
+		t.Fatal(got)
+	}
+}
+
+func TestLiteBody(t *testing.T) {
+	env := newTestEnv(t, okText)
+	env.post(t, "/v1/messages", `{"model":"gpt-6.3-astra","stream":true,"system":"Be brief.","tools":[{"name":"Read","description":"Read <file> & more","input_schema":{"type": "object", "properties": {"path": {"type":"string"}}}}],"messages":[{"role":"user","content":"hi"}],"output_config":{"effort":"xhigh"}}`, "x-astra-cache-key", "k", "x-astra-loop-key", "k")
+	want := `{"model":"gpt-6.3-astra","stream":true,"input":[{"type":"additional_tools","role":"developer","tools":[{"type":"namespace","name":"functions","description":"","tools":[{"type":"function","name":"Read","description":"Read <file> & more","strict":false,"parameters":{"type":"object","properties":{"path":{"type":"string"}}}}]}]},{"type":"message","role":"developer","content":[{"type":"input_text","text":"Be brief."}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}],"tool_choice":"auto","parallel_tool_calls":false,"reasoning":{"effort":"xhigh","summary":"auto","context":"all_turns"},"store":false,"stream_options":{"reasoning_summary_delivery":"sequential_cutoff"},"include":["reasoning.encrypted_content"],"prompt_cache_key":"` + uuidV5("k") + `","text":{"verbosity":"low"}}`
+	if got := string(env.codex.posts()[0].Body); got != want {
+		t.Fatalf("body\n%s\nwant\n%s", got, want)
+	}
+}
+
+func TestClassicBody(t *testing.T) {
+	env := newTestEnv(t, okText)
+	env.post(t, "/v1/messages", `{"model":"gpt-classic","stream":true,"system":"S","tools":[{"name":"Read","description":"d","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hi"}]}`, "x-astra-cache-key", "k", "x-astra-loop-key", "k")
+	post := env.codex.posts()[0]
+	want := `{"model":"gpt-classic","stream":true,"input":[{"type":"message","role":"developer","content":[{"type":"input_text","text":"S"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}],"tools":[{"type":"function","name":"Read","description":"d","strict":false,"parameters":{"type":"object"}}],"tool_choice":"auto","parallel_tool_calls":false,"reasoning":{"effort":"high","summary":"auto"},"store":false,"stream_options":{"reasoning_summary_delivery":"sequential_cutoff"},"include":["reasoning.encrypted_content"],"prompt_cache_key":"` + uuidV5("k") + `"}`
+	if string(post.Body) != want || post.Header.Get("X-Openai-Internal-Codex-Responses-Lite") != "" {
+		t.Fatalf("body\n%s\nwant\n%s", post.Body, want)
+	}
+}
+
+func TestNoAdditionalToolsItemWithoutTools(t *testing.T) {
+	env := newTestEnv(t, okText)
+	env.post(t, "/v1/messages", plainRequest)
+	if bytes.Contains(env.codex.posts()[0].Body, []byte("additional_tools")) || bytes.Contains(env.codex.posts()[0].Body, []byte(`"role":"developer"`)) {
+		t.Fatal(string(env.codex.posts()[0].Body))
+	}
+}
+
+func TestToolChoiceNone(t *testing.T) {
+	env := newTestEnv(t, okText)
+	env.post(t, "/v1/messages", `{"model":"gpt-6.3-astra","tool_choice":{"type":"none"},"messages":[{"role":"user","content":"hi"}]}`)
+	if string(env.lastBody(t)["tool_choice"]) != `"none"` {
+		t.Fatal(string(env.lastBody(t)["tool_choice"]))
+	}
+}
+
+func TestToolChoiceAnyIsRejected(t *testing.T) {
+	env := newTestEnv(t)
+	wantFailure(t, env.post(t, "/v1/messages", `{"model":"gpt-6.3-astra","tool_choice":{"type":"any"},"messages":[{"role":"user","content":"hi"}]}`), 400, "invalid_request_error", "tool_choice any is not supported for Astra")
+}
+
+func TestToolChoiceToolIsRejected(t *testing.T) {
+	env := newTestEnv(t)
+	wantFailure(t, env.post(t, "/v1/messages", `{"model":"gpt-6.3-astra","tool_choice":{"type":"tool","name":"Read"},"messages":[{"role":"user","content":"hi"}]}`), 400, "invalid_request_error", "tool_choice tool is not supported for Astra")
+}
+
+func TestToolNameOutsidePatternIsRejected(t *testing.T) {
+	env := newTestEnv(t)
+	wantFailure(t, env.post(t, "/v1/messages", `{"model":"gpt-6.3-astra","tools":[{"name":"a.b","input_schema":{}}],"messages":[{"role":"user","content":"hi"}]}`), 400, "invalid_request_error", `Tool name "a.b" is not supported by Astra.`)
+}
+
+func TestEffortAbsentOrNumericIsHigh(t *testing.T) {
+	for _, config := range []string{``, `,"output_config":{"effort":3}`} {
+		env := newTestEnv(t, okText)
+		env.post(t, "/v1/messages", `{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}]`+config+`}`)
+		if string(env.lastBody(t)["reasoning"]) != `{"effort":"high","summary":"auto","context":"all_turns"}` {
+			t.Fatal(string(env.lastBody(t)["reasoning"]))
+		}
+	}
+}
+
+func TestOutputFormatJSONSchema(t *testing.T) {
+	env := newTestEnv(t, okText)
+	env.post(t, "/v1/messages", `{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}],"output_config":{"format":{"type":"json_schema","schema":{"type": "object"}}}}`)
+	if string(env.lastBody(t)["text"]) != `{"verbosity":"low","format":{"type":"json_schema","name":"codex_output_schema","strict":true,"schema":{"type":"object"}}}` {
+		t.Fatal(string(env.lastBody(t)["text"]))
+	}
+}
+
+func TestIgnoredTopLevelKeysDoNotReachBackend(t *testing.T) {
+	env := newTestEnv(t, okText)
+	env.post(t, "/v1/messages", `{"model":"gpt-6.3-astra","max_tokens":5,"thinking":{"type":"adaptive"},"context_management":{},"metadata":{"user_id":"u"},"stop_sequences":["x"],"novel":1,"messages":[{"role":"user","content":"hi"}]}`)
+	body := env.lastBody(t)
+	for _, key := range []string{"max_tokens", "thinking", "context_management", "metadata", "stop_sequences", "novel"} {
+		if _, ok := body[key]; ok {
+			t.Errorf("%s forwarded", key)
+		}
+	}
+}
+
+func TestModelsReadOnceWithAccountHeaders(t *testing.T) {
+	env := newTestEnv(t, okText, okText)
+	env.post(t, "/v1/messages", plainRequest)
+	env.post(t, "/v1/messages", plainRequest)
+	reads := env.codex.modelReads()
+	if len(reads) != 1 || reads[0].Method != http.MethodGet || reads[0].Query != "client_version=0.177.4" || reads[0].Header.Get("Authorization") != "Bearer "+env.login.Access || reads[0].Header.Get("Chatgpt-Account-Id") != env.login.AccountID || reads[0].Header.Get("Version") != "0.177.4" || reads[0].Header.Get("Originator") != "codex_cli_rs" {
+		t.Fatal(reads)
+	}
+}
+
+func TestModelsReadAgainAfterOneHour(t *testing.T) {
+	env := newTestEnv(t, okText, okText)
+	now := time.Now()
+	env.gateway.backend.now = func() time.Time { return now }
+	env.post(t, "/v1/messages", plainRequest)
+	now = now.Add(61 * time.Minute)
+	env.post(t, "/v1/messages", plainRequest)
+	if len(env.codex.modelReads()) != 2 {
+		t.Fatal(len(env.codex.modelReads()))
+	}
+}
+
+func TestModelsReadFailureUsesCachedValue(t *testing.T) {
+	env := newTestEnv(t, okText, okText)
+	now := time.Now()
+	env.gateway.backend.now = func() time.Time { return now }
+	env.post(t, "/v1/messages", plainRequest)
+	now = now.Add(2 * time.Hour)
+	env.codex.mu.Lock()
+	env.codex.models = func(w http.ResponseWriter) { w.WriteHeader(502) }
+	env.codex.mu.Unlock()
+	if w := env.post(t, "/v1/messages", plainRequest); w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+}
+
+func TestModelsReadFailureWithoutCacheFails(t *testing.T) {
+	env := newTestEnv(t)
+	env.codex.models = func(w http.ResponseWriter) { w.WriteHeader(502) }
+	wantFailure(t, env.post(t, "/v1/messages", plainRequest), 500, "api_error", "Astra backend request failed (http 502).")
+}
+
+func TestModelMissingFromFreshListIsNotFound(t *testing.T) {
+	env := newTestEnv(t)
+	wantFailure(t, env.post(t, "/v1/messages", `{"model":"gpt-unknown","messages":[{"role":"user","content":"hi"}]}`), 404, "not_found_error", "Model gpt-unknown is not available for this ChatGPT account.")
+}
+
+func TestModelsReadAgainAfterBackend404(t *testing.T) {
+	env := newTestEnv(t, status(404, `{"detail":"Not Found"}`), okText)
+	env.post(t, "/v1/messages", plainRequest)
+	env.post(t, "/v1/messages", plainRequest)
+	if len(env.codex.modelReads()) != 2 {
+		t.Fatal(len(env.codex.modelReads()))
+	}
+}
+
+func TestConcurrentFirstModelReadsShareOneRequest(t *testing.T) {
+	release := make(chan struct{})
+	env := newTestEnv(t, okText, okText, okText)
+	env.codex.models = func(w http.ResponseWriter) {
+		<-release
+		io.WriteString(w, testModels)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			env.post(t, "/v1/messages", plainRequest)
+		}()
+	}
+	time.Sleep(100 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	if len(env.codex.modelReads()) != 1 {
+		t.Fatal(len(env.codex.modelReads()))
+	}
+}
+
+func TestBackendHTTPContextLengthIsOverflow(t *testing.T) {
+	env := newTestEnv(t, status(400, `{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"too long"}}`))
+	wantFailure(t, env.post(t, "/v1/messages", plainRequest), 400, "invalid_request_error", "prompt is too long: 869820 tokens > 828400 maximum")
+}
+
+func TestBackend413IsOverflow(t *testing.T) {
+	env := newTestEnv(t, status(413, ``))
+	wantFailure(t, env.post(t, "/v1/messages", plainRequest), 400, "invalid_request_error", "prompt is too long: 869820 tokens > 828400 maximum")
+}
+
+func TestOverflowReportsEstimateWhenLarger(t *testing.T) {
+	env := newTestEnv(t, status(413, ``))
+	big := `{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"` + strings.Repeat("a", 4*900000) + `"}]}`
+	want := estimateBody(t, big)
+	if want <= 869820 {
+		t.Fatal("fixture too small")
+	}
+	wantFailure(t, env.post(t, "/v1/messages", big), 400, "invalid_request_error", fmt.Sprintf("prompt is too long: %d tokens > 828400 maximum", want))
+}
+
+func TestBackend401IsRecoveredThenLoginExpired(t *testing.T) {
+	login := newTestLogin(t)
+	next := rotated(t)
+	tokens := newTokenServer(t, issue(t, next))
+	fx := newAuthFixture(t, login.document(), tokens.URL)
+	codex := newFakeCodex(t, status(401, ``), status(401, ``))
+	g := NewGateway(context.Background(), fx.store, NewBackend(context.Background(), fx.store, gatewayHTTPClient(), codex.URL), nil)
+	codex.models = func(w http.ResponseWriter) { io.WriteString(w, testModels) }
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "http://astra.local/v1/messages", strings.NewReader(plainRequest)))
+	wantFailure(t, w, 400, "invalid_request_error", loginExpiredMessage)
+	posts := codex.posts()
+	if len(posts) != 2 || posts[1].Header.Get("Authorization") != "Bearer "+next["access_token"] {
+		t.Fatal(len(posts))
+	}
+}
+
+func TestOtherBackendHTTPFailureIsAPIError(t *testing.T) {
+	env := newTestEnv(t, status(403, `{"error":{"code":"some_denial","message":"private text"}}`))
+	wantFailure(t, env.post(t, "/v1/messages", plainRequest), 500, "api_error", "Astra backend request failed (http 403).")
+}
+
+func TestBackendRedirectIsAnError(t *testing.T) {
+	env := newTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://example.invalid/", http.StatusTemporaryRedirect)
 	})
-	body, err := json.Marshal(Object{"model": astra, "messages": []Object{{"role": "user", "content": "hi"}}, "stream": stream})
-	if err != nil {
-		t.Fatal(err)
-	}
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, gatewayRequest("POST", "/v1/messages", string(body)))
-	return w
+	wantFailure(t, env.post(t, "/v1/messages", plainRequest), 500, "api_error", "Astra backend request failed (http 307).")
 }
 
-func gatewayEvents() []Event {
-	return []Event{{Text: "I "}, {Text: "will check."}, {ToolID: "call_1", ToolName: "list", Arguments: json.RawMessage(`{"path":"a"}`)}, {InputTokens: 8, OutputTokens: 2}, {InputTokens: 8, OutputTokens: 6}}
+func TestNotSignedInIsBadRequest(t *testing.T) {
+	env := newTestEnv(t)
+	writeAuthFile(t, env.auth.path, `{"auth_mode":"apikey","OPENAI_API_KEY":"sk-x"}`)
+	wantFailure(t, env.post(t, "/v1/messages", plainRequest), 400, "invalid_request_error", notSignedInMessage)
 }
 
-func TestGatewayMessage(t *testing.T) {
-	w := runAstra(t, false, gatewayEvents(), nil)
-	var msg Object
-	if err := json.Unmarshal(w.Body.Bytes(), &msg); err != nil {
-		t.Fatal(err)
-	}
-	want := []any{Object{"type": "text", "text": "I will check."}, Object{"type": "tool_use", "id": "call_1", "name": "list", "input": Object{"path": "a"}}}
-	if !reflect.DeepEqual(msg["content"], want) || msg["stop_reason"] != "tool_use" {
-		t.Fatalf("unexpected message %v", msg)
-	}
+type streamClient struct {
+	resp   *http.Response
+	reader *bufio.Reader
 }
 
-func readGatewayStream(t *testing.T, w *httptest.ResponseRecorder) []Object {
+func openStream(t *testing.T, server *httptest.Server, body string) *streamClient {
 	t.Helper()
-	if !w.Flushed || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/event-stream") {
-		t.Fatal("expected flushed event stream")
-	}
-	var events []Object
-	for _, raw := range strings.Split(strings.TrimSuffix(w.Body.String(), "\n\n"), "\n\n") {
-		name, data, ok := strings.Cut(raw, "\ndata: ")
-		var event Object
-		if !ok || json.Unmarshal([]byte(data), &event) != nil || "event: "+event["type"].(string) != name {
-			t.Fatalf("bad event %q", raw)
-		}
-		events = append(events, event)
-	}
-	return events
-}
-
-func TestGatewayStream(t *testing.T) {
-	events := readGatewayStream(t, runAstra(t, true, gatewayEvents(), nil))
-	var types []string
-	for _, e := range events {
-		types = append(types, e["type"].(string))
-	}
-	want := []string{"message_start", "content_block_start", "content_block_delta", "content_block_delta", "content_block_stop", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"}
-	if !reflect.DeepEqual(types, want) {
-		t.Fatalf("got %v", types)
-	}
-	if events[5]["index"] != float64(1) || events[6]["delta"].(Object)["partial_json"] != `{"path":"a"}` || events[8]["delta"].(Object)["stop_reason"] != "tool_use" {
-		t.Fatal("bad tool stream")
-	}
-}
-
-func TestGatewayStreamUsage(t *testing.T) {
-	events := readGatewayStream(t, runAstra(t, true, gatewayEvents(), nil))
-	usage := events[len(events)-2]["usage"]
-	if !reflect.DeepEqual(usage, Object{"input_tokens": float64(8), "output_tokens": float64(6)}) {
-		t.Fatalf("usage = %v", usage)
-	}
-}
-
-func TestGatewayRateLimitBeforeStream(t *testing.T) {
-	w := runAstra(t, true, nil, &APIError{429, "rate_limit_error", "too many requests"})
-	if w.Code != 429 || !strings.Contains(w.Body.String(), "rate_limit_error") {
-		t.Fatalf("got %d %s", w.Code, w.Body)
-	}
-}
-
-func TestGatewayFailureDuringStream(t *testing.T) {
-	events := readGatewayStream(t, runAstra(t, true, []Event{{Text: "hello"}}, &APIError{529, "overloaded_error", "busy"}))
-	if events[len(events)-1]["type"] != "error" {
-		t.Fatalf("missing stream error")
-	}
-}
-
-func TestGatewayModelTimestamp(t *testing.T) {
-	h := testGateway(t, nil, nil)
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, gatewayRequest("GET", "/v1/models/"+astra, ""))
-	var model struct {
-		Created *time.Time `json:"created_at"`
-	}
-	if err := json.Unmarshal(w.Body.Bytes(), &model); err != nil || model.Created == nil {
-		t.Fatal("expected an RFC 3339 timestamp")
-	}
-}
-
-func TestGatewayInvalidFirstTool(t *testing.T) {
-	w := runAstra(t, true, []Event{{ToolID: "call_1", ToolName: "list", Arguments: json.RawMessage("[]")}}, nil)
-	if w.Code != 502 {
-		t.Fatalf("got %d", w.Code)
-	}
-}
-
-func TestGatewayStreamingOverHTTP(t *testing.T) {
-	ready := make(chan struct{})
-	srv := httptest.NewServer(testGateway(t, nil, func(ctx context.Context, t Turn, emit func(Event) error) error {
-		if err := emit(Event{Text: "first"}); err != nil {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ready:
-			return emit(Event{Text: "second"})
-		}
-	}))
-	defer srv.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, "POST", srv.URL+"/v1/messages", strings.NewReader(`{"model":"`+astra+`","stream":true}`))
+	req, _ := http.NewRequest(http.MethodPost, server.URL+"/v1/messages", strings.NewReader(body))
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := srv.Client().Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer res.Body.Close()
-	scanner := bufio.NewScanner(res.Body)
-	var first, second, done bool
-	for scanner.Scan() {
-		line := scanner.Text()
-		switch {
-		case strings.Contains(line, `"text":"first"`):
-			first = true
-			close(ready)
-		case strings.Contains(line, `"text":"second"`):
-			second = true
-		case strings.Contains(line, `"stop_reason":"end_turn"`):
-			done = true
+	t.Cleanup(func() { resp.Body.Close() })
+	return &streamClient{resp: resp, reader: bufio.NewReader(resp.Body)}
+}
+
+func (c *streamClient) next(t *testing.T) string {
+	t.Helper()
+	var name string
+	for {
+		line, err := c.reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("stream ended: %v", err)
 		}
-	}
-	if scanner.Err() != nil || !first || !second || !done {
-		t.Fatalf("stream did not complete: %v", scanner.Err())
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "event: ") {
+			name = strings.TrimPrefix(line, "event: ")
+		}
+		if strings.HasPrefix(line, "data: ") {
+			return name
+		}
 	}
 }
 
-func TestStreamSendsHeartbeatDuringGeneration(t *testing.T) {
-	ticks := make(chan time.Time)
-	gen := func(ctx context.Context, turn Turn, emit func(Event) error) error {
+func heldStream(release <-chan struct{}, events ...string) func(http.ResponseWriter, *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		w.(http.Flusher).Flush()
 		select {
-		case ticks <- time.Now():
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(time.Second):
-			return nil
+		case <-release:
+		case <-r.Context().Done():
+			return
 		}
-		return emit(Event{Text: "ok"})
+		sse(events...)(w, r)
 	}
-	w := httptest.NewRecorder()
-	response := gatewayResponse{w: w, stream: true, content: []Object{}}
-	if err := response.generate(t.Context(), gen, Turn{}, ticks); err != nil {
-		t.Fatal(err)
+}
+
+func TestCommitAfterSixtySecondsWithoutContent(t *testing.T) {
+	release := make(chan struct{})
+	env := newTestEnv(t, heldStream(release, itemDone(0, backendMessage("m", "late")), completedEvent("")))
+	server := httptest.NewServer(env.gateway)
+	defer server.Close()
+	go env.clock.fire(t, 60*time.Second)
+	stream := openStream(t, server, plainRequest)
+	if stream.resp.StatusCode != 200 || stream.next(t) != "message_start" {
+		t.Fatal(stream.resp.StatusCode)
 	}
-	if !strings.Contains(w.Body.String(), "event: ping\n") {
+	close(release)
+	if stream.next(t) != "content_block_start" {
+		t.Fatal("content after commit")
+	}
+}
+
+func TestPingEveryFifteenSecondsAfterCommit(t *testing.T) {
+	release := make(chan struct{})
+	env := newTestEnv(t, heldStream(release))
+	server := httptest.NewServer(env.gateway)
+	defer server.Close()
+	defer close(release)
+	go env.clock.fire(t, 60*time.Second)
+	stream := openStream(t, server, plainRequest)
+	stream.next(t)
+	env.clock.fire(t, 15*time.Second)
+	if name := stream.next(t); name != "ping" {
+		t.Fatal(name)
+	}
+}
+
+func TestErrorBeforeCommitIsHTTPStatus(t *testing.T) {
+	release := make(chan struct{})
+	env := newTestEnv(t, heldStream(release, `{"type":"response.failed","response":{"error":{"code":"context_length_exceeded"}}}`))
+	server := httptest.NewServer(env.gateway)
+	defer server.Close()
+	close(release)
+	stream := openStream(t, server, plainRequest)
+	if stream.resp.StatusCode != 400 {
+		t.Fatal(stream.resp.StatusCode)
+	}
+}
+
+func TestToolOnlyResponseCommitsAtCompleted(t *testing.T) {
+	env := newTestEnv(t, sse(itemDone(0, callItem("call_1", "Read", `{}`)), completedEvent("")))
+	w := env.post(t, "/v1/messages", plainRequest)
+	events := readEvents(t, w.Body.String())
+	if w.Code != 200 || events[0].Name != "message_start" || events[1].Name != "content_block_start" {
 		t.Fatal(w.Body.String())
 	}
 }
 
-func TestImageEncodingDoesNotInflateTokenEstimate(t *testing.T) {
-	h := testGateway(t, nil, nil)
-	count := func(data string) int {
-		body := `{"model":"` + astra + `","messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"` + data + `"}}]}]}`
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, gatewayRequest("POST", "/v1/messages/count_tokens", body))
-		var response struct {
-			Input int `json:"input_tokens"`
+func goroutines() int {
+	runtime.GC()
+	return runtime.NumGoroutine()
+}
+
+func waitGoroutines(t *testing.T, want int) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for goroutines() > want {
+		if time.Now().After(deadline) {
+			buf := make([]byte, 1<<20)
+			t.Fatalf("goroutines %d > %d\n%s", runtime.NumGoroutine(), want, buf[:runtime.Stack(buf, true)])
 		}
-		if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
-			t.Fatal(err)
-		}
-		return response.Input
-	}
-	const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
-	if count(png) != count(png+strings.Repeat("AAAA", 10000)) {
-		t.Fatal("encoding bytes counted as text")
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 
-func TestToolUsageBeforeCodexTotals(t *testing.T) {
-	w := runAstra(t, false, []Event{{ToolName: "Read", ToolID: "call", Arguments: json.RawMessage(`{"path":"file"}`)}}, nil)
-	var response struct {
-		Usage struct {
-			Input  int `json:"input_tokens"`
-			Output int `json:"output_tokens"`
+func TestClientDisconnectCancelsBackendWithinOneSecond(t *testing.T) {
+	backendDone := make(chan time.Time, 1)
+	started := make(chan struct{})
+	env := newTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		sse(itemAdded(0, `{"id":"m","type":"message","role":"assistant","content":[]}`), textDelta(0, "m", "partial"))(w, r)
+		close(started)
+		<-r.Context().Done()
+		backendDone <- time.Now()
+	})
+	server := httptest.NewServer(env.gateway)
+	defer server.Close()
+	server.Client().Get(server.URL + "/warm")
+	before := goroutines()
+	stream := openStream(t, server, plainRequest)
+	stream.next(t)
+	<-started
+	closed := time.Now()
+	stream.resp.Body.Close()
+	select {
+	case at := <-backendDone:
+		if at.Sub(closed) > time.Second {
+			t.Fatal("backend cancelled late")
 		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("backend request not cancelled")
 	}
-	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
-		t.Fatal(err)
+	if len(env.codex.posts()) != 1 {
+		t.Fatal("retried")
 	}
-	if response.Usage.Input <= 0 || response.Usage.Output <= 0 {
-		t.Fatal(response.Usage)
+	http.DefaultClient.CloseIdleConnections()
+	server.CloseClientConnections()
+	waitGoroutines(t, before)
+}
+
+type failingWriter struct {
+	header http.Header
+	writes int
+}
+
+func (f *failingWriter) Header() http.Header { return f.header }
+func (f *failingWriter) WriteHeader(int)     {}
+func (f *failingWriter) Write(p []byte) (int, error) {
+	f.writes++
+	if f.writes > 1 {
+		return 0, io.ErrClosedPipe
+	}
+	return len(p), nil
+}
+
+func TestClientWriteFailureCancelsBackend(t *testing.T) {
+	backendDone := make(chan struct{})
+	env := newTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		sse(itemAdded(0, `{"id":"m","type":"message","role":"assistant","content":[]}`), textDelta(0, "m", "a"), textDelta(0, "m", "b"))(w, r)
+		<-r.Context().Done()
+		close(backendDone)
+	})
+	before := goroutines()
+	r := httptest.NewRequest(http.MethodPost, "http://astra.local/v1/messages", strings.NewReader(plainRequest))
+	done := make(chan struct{})
+	go func() {
+		env.gateway.ServeHTTP(&failingWriter{header: http.Header{}}, r)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler kept running after write failure")
+	}
+	select {
+	case <-backendDone:
+	case <-time.After(time.Second):
+		t.Fatal("backend not cancelled")
+	}
+	if len(env.codex.posts()) != 1 {
+		t.Fatal("retried")
+	}
+	waitGoroutines(t, before+2)
+}
+
+func TestParallelRequestsOnTwoCacheKeys(t *testing.T) {
+	var responses []func(http.ResponseWriter, *http.Request)
+	for i := 0; i < 8; i++ {
+		responses = append(responses, okText)
+	}
+	env := newTestEnv(t, responses...)
+	var wg sync.WaitGroup
+	codes := make([]int, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			key := "s" + itoa(i%2)
+			codes[i] = env.post(t, "/v1/messages", plainRequest, "x-astra-cache-key", key, "x-astra-loop-key", key).Code
+		}(i)
+	}
+	wg.Wait()
+	sessions := map[string]int{}
+	for _, p := range env.codex.posts() {
+		sessions[p.Header.Get("Session-Id")]++
+	}
+	if len(sessions) != 2 || sessions[uuidV5("s0")] != 4 || sessions[uuidV5("s1")] != 4 {
+		t.Fatal(sessions, codes)
+	}
+	for _, code := range codes {
+		if code != 200 {
+			t.Fatal(codes)
+		}
 	}
 }
 
-func TestToolUsageIncludesPrecedingText(t *testing.T) {
-	w := runAstra(t, false, []Event{{Text: "Four plus four."}, {ToolName: "Read", ToolID: "test", Arguments: json.RawMessage(`{}`)}}, nil)
-	var msg struct {
-		Usage struct {
-			Output int `json:"output_tokens"`
-		}
-	}
-	if err := json.Unmarshal(w.Body.Bytes(), &msg); err != nil {
-		t.Fatal(err)
-	}
-	if msg.Usage.Output != 6 {
-		t.Fatalf("got %d estimated output tokens", msg.Usage.Output)
+func TestShutdownCancelsBackendRequest(t *testing.T) {
+	backendDone := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	env := newTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+		close(backendDone)
+	})
+	r := httptest.NewRequest(http.MethodPost, "http://astra.local/v1/messages", strings.NewReader(plainRequest)).WithContext(ctx)
+	go env.gateway.ServeHTTP(httptest.NewRecorder(), r)
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	select {
+	case <-backendDone:
+	case <-time.After(time.Second):
+		t.Fatal("not cancelled")
 	}
 }
