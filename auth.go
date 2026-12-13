@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -41,6 +42,7 @@ const (
 	codeRefreshRevoked  = "refresh_token_invalidated"
 	codeInvalidGrant    = "invalid_grant"
 	maxAuthSymlinkDepth = 40
+	lockRetryInterval   = 10 * time.Millisecond
 )
 
 var (
@@ -49,6 +51,7 @@ var (
 	errAccountChanged     = &APIError{400, "invalid_request_error", "ChatGPT account changed during the request. Retry."}
 	errAuthFileUnsafe     = &APIError{400, "invalid_request_error", "auth.json cannot be updated safely."}
 	errRefreshedElsewhere = &APIError{529, "overloaded_error", "ChatGPT login is being refreshed elsewhere."}
+	errAuthUnreadable     = &APIError{500, "api_error", "cannot read auth.json"}
 	jwtPattern            = regexp.MustCompile(`eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*`)
 	knownRefreshCodes     = map[string]bool{
 		codeRefreshReused: true, codeRefreshExpired: true, codeRefreshRevoked: true, codeInvalidGrant: true,
@@ -124,9 +127,10 @@ type pendingTokens struct {
 }
 
 type refreshFlight struct {
-	done  chan struct{}
-	creds Credentials
-	err   error
+	failed string
+	done   chan struct{}
+	creds  Credentials
+	err    error
 }
 
 func NewAuthStore(ctx context.Context, home string, client *http.Client, tokenURL string) *AuthStore {
@@ -166,7 +170,9 @@ func gatewayHTTPClient() *http.Client {
 	}
 }
 
-func (s *AuthStore) authPath() string { return filepath.Join(s.home, "auth.json") }
+func (s *AuthStore) authPath() string { return s.home + string(os.PathSeparator) + "auth.json" }
+
+func (s *AuthStore) lockPath() string { return s.home + string(os.PathSeparator) + "auth.lock" }
 
 func (s *AuthStore) Pin() (Identity, error) {
 	st, err := s.load(false)
@@ -184,31 +190,14 @@ func (s *AuthStore) Credentials(ctx context.Context, pin Identity) (Credentials,
 	if st.identity != pin {
 		return Credentials{}, errAccountChanged
 	}
-	if st, err = s.settlePending(st); err != nil {
-		return Credentials{}, err
-	}
-	reason := s.expiring(st)
-	if reason == "" {
+	if !s.hasPending(pin) && s.expiring(st) == "" {
 		return st.credentials(), nil
 	}
-	return s.refresh(ctx, pin, st.access, reason)
+	return s.refresh(ctx, pin, "")
 }
 
 func (s *AuthStore) Unauthorized(ctx context.Context, pin Identity, failed string) (Credentials, error) {
-	st, err := s.load(true)
-	if err != nil {
-		return Credentials{}, err
-	}
-	if st.identity != pin {
-		return Credentials{}, errAccountChanged
-	}
-	if st, err = s.settlePending(st); err != nil {
-		return Credentials{}, err
-	}
-	if st.access != failed {
-		return st.credentials(), nil
-	}
-	return s.refresh(ctx, pin, failed, reasonUnauthorized)
+	return s.refresh(ctx, pin, failed)
 }
 
 func (s *AuthStore) Send(ctx context.Context, pin Identity, send func(Credentials) (*http.Response, error)) (*http.Response, error) {
@@ -263,13 +252,25 @@ func (st *authState) credentials() Credentials {
 	return Credentials{AccessToken: st.access, AccountID: st.identity.AccountID, Fedramp: st.fedramp, Identity: st.identity}
 }
 
-func (s *AuthStore) expiring(st *authState) string {
-	now := s.now()
+func accessExpiry(access string) (time.Time, bool) {
 	var claims struct {
 		Exp *float64 `json:"exp"`
 	}
-	if decodeJWT(st.access, &claims) && claims.Exp != nil {
-		if !now.Add(refreshWindow).Before(time.Unix(int64(*claims.Exp), 0)) {
+	if !decodeJWT(access, &claims) || claims.Exp == nil {
+		return time.Time{}, false
+	}
+	return time.Unix(int64(*claims.Exp), 0), true
+}
+
+func (s *AuthStore) expired(st *authState) bool {
+	exp, ok := accessExpiry(st.access)
+	return ok && !s.now().Before(exp)
+}
+
+func (s *AuthStore) expiring(st *authState) string {
+	now := s.now()
+	if exp, ok := accessExpiry(st.access); ok {
+		if !now.Add(refreshWindow).Before(exp) {
 			return reasonProactive
 		}
 		return ""
@@ -283,7 +284,7 @@ func (s *AuthStore) expiring(st *authState) string {
 func (s *AuthStore) load(force bool) (*authState, error) {
 	info, err := os.Stat(s.authPath())
 	if err != nil {
-		return nil, errNotSignedIn
+		return nil, readFailure(err)
 	}
 	stamp := stampOf(info)
 	s.mu.Lock()
@@ -305,16 +306,16 @@ func (s *AuthStore) load(force bool) (*authState, error) {
 func (s *AuthStore) read() (*authState, error) {
 	file, err := os.Open(s.authPath())
 	if err != nil {
-		return nil, errNotSignedIn
+		return nil, readFailure(err)
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
-		return nil, errNotSignedIn
+		return nil, readFailure(err)
 	}
 	data, err := io.ReadAll(file)
 	if err != nil {
-		return nil, errNotSignedIn
+		return nil, readFailure(err)
 	}
 	st, err := parseAuth(data)
 	if err != nil {
@@ -322,6 +323,13 @@ func (s *AuthStore) read() (*authState, error) {
 	}
 	st.stamp = stampOf(info)
 	return st, nil
+}
+
+func readFailure(err error) error {
+	if errors.Is(err, fs.ErrNotExist) {
+		return errNotSignedIn
+	}
+	return errAuthUnreadable
 }
 
 func stampOf(info os.FileInfo) fileStamp {
@@ -410,43 +418,50 @@ func decodeJWT(token string, target any) bool {
 	return json.Unmarshal(payload, target) == nil
 }
 
-func (s *AuthStore) settlePending(st *authState) (*authState, error) {
+func (s *AuthStore) hasPending(pin Identity) bool {
 	s.mu.Lock()
-	p := s.pending
-	if p != nil && (p.identity != st.identity || p.baseAccess != st.access || p.baseRefresh != st.refresh) {
-		s.pending, p = nil, nil
-	}
-	s.mu.Unlock()
-	if p == nil {
-		return st, nil
-	}
-	return s.persist(st.identity, p)
+	defer s.mu.Unlock()
+	return s.pending != nil && s.pending.identity == pin
 }
 
-func (s *AuthStore) refresh(ctx context.Context, pin Identity, trigger, reason string) (Credentials, error) {
-	s.mu.Lock()
-	flight := s.flights[pin]
-	if flight == nil {
-		flight = &refreshFlight{done: make(chan struct{})}
-		s.flights[pin] = flight
-		go func() {
-			flight.creds, flight.err = s.runRefresh(pin, trigger, reason)
-			s.mu.Lock()
-			delete(s.flights, pin)
-			s.mu.Unlock()
-			close(flight.done)
-		}()
-	}
-	s.mu.Unlock()
-	select {
-	case <-flight.done:
-		return flight.creds, flight.err
-	case <-ctx.Done():
-		return Credentials{}, ctx.Err()
+func (p *pendingTokens) basedOn(st *authState) bool {
+	return p.identity == st.identity && p.baseAccess == st.access && p.baseRefresh == st.refresh
+}
+
+func (s *AuthStore) refresh(ctx context.Context, pin Identity, failed string) (Credentials, error) {
+	for attempt := 0; ; attempt++ {
+		flight := s.flight(pin, failed)
+		select {
+		case <-flight.done:
+		case <-ctx.Done():
+			return Credentials{}, ctx.Err()
+		}
+		joinedOther := failed != "" && flight.failed != failed
+		if attempt > 0 || !joinedOther || flight.err != nil || flight.creds.AccessToken != failed {
+			return flight.creds, flight.err
+		}
 	}
 }
 
-func (s *AuthStore) runRefresh(pin Identity, trigger, reason string) (Credentials, error) {
+func (s *AuthStore) flight(pin Identity, failed string) *refreshFlight {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if flight := s.flights[pin]; flight != nil {
+		return flight
+	}
+	flight := &refreshFlight{failed: failed, done: make(chan struct{})}
+	s.flights[pin] = flight
+	go func() {
+		flight.creds, flight.err = s.runRefresh(pin, failed)
+		s.mu.Lock()
+		delete(s.flights, pin)
+		s.mu.Unlock()
+		close(flight.done)
+	}()
+	return flight
+}
+
+func (s *AuthStore) runRefresh(pin Identity, failed string) (Credentials, error) {
 	st, err := s.load(true)
 	if err != nil {
 		return Credentials{}, err
@@ -454,36 +469,71 @@ func (s *AuthStore) runRefresh(pin Identity, trigger, reason string) (Credential
 	if st.identity != pin {
 		return Credentials{}, errAccountChanged
 	}
-	if st, err = s.settlePending(st); err != nil {
-		return Credentials{}, err
+	view, carried := s.settle(st)
+	if view.identity != pin {
+		return Credentials{}, errAccountChanged
 	}
-	if st.access != trigger && s.expiring(st) == "" {
-		return st.credentials(), nil
+	reason := s.expiring(view)
+	if failed != "" && view.access == failed {
+		reason = reasonUnauthorized
+	}
+	if reason == "" {
+		return view.credentials(), nil
 	}
 	if !s.replaceable() {
 		return Credentials{}, errAuthFileUnsafe
 	}
-	fileAccess, fileRefresh := st.access, st.refresh
-	s.mu.Lock()
-	if p := s.pending; p != nil {
-		fileAccess, fileRefresh = p.baseAccess, p.baseRefresh
-	}
-	s.mu.Unlock()
-	response, failure := s.requestRefresh(st.refresh, reason)
+	response, failure := s.requestRefresh(view.refresh, reason)
 	if failure != nil {
-		return s.recover(pin, st.refresh, fileRefresh, failure)
+		return s.recover(pin, view.refresh, st.refresh, failure)
 	}
-	next, err := s.persist(pin, &pendingTokens{
-		identity: pin, baseAccess: fileAccess, baseRefresh: fileRefresh,
-		idToken: response.IDToken, access: response.AccessToken, refresh: response.RefreshToken, at: s.now(),
-	})
-	if err != nil {
-		return Credentials{}, err
-	}
+	next, _ := s.persist(st, carried.rotate(st, response, s.now()))
 	if next.identity != pin {
 		return Credentials{}, errAccountChanged
 	}
+	if response.AccessToken == "" && (s.expired(next) || next.access == failed) {
+		return Credentials{}, refreshUnavailable("no access token")
+	}
 	return next.credentials(), nil
+}
+
+func (s *AuthStore) settle(st *authState) (*authState, *pendingTokens) {
+	s.mu.Lock()
+	p := s.pending
+	if p != nil && !p.basedOn(st) {
+		s.pending, p = nil, nil
+	}
+	s.mu.Unlock()
+	if p == nil {
+		return st, nil
+	}
+	view, kept := s.persist(st, p)
+	if !kept {
+		return view, nil
+	}
+	return view, p
+}
+
+func (p *pendingTokens) rotate(file *authState, response tokenResponse, at time.Time) *pendingTokens {
+	next := &pendingTokens{
+		identity: file.identity, baseAccess: file.access, baseRefresh: file.refresh,
+		idToken: response.IDToken, access: response.AccessToken, refresh: response.RefreshToken, at: at,
+	}
+	if p != nil {
+		next.idToken = firstNonEmpty(next.idToken, p.idToken)
+		next.access = firstNonEmpty(next.access, p.access)
+		next.refresh = firstNonEmpty(next.refresh, p.refresh)
+	}
+	return next
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if value != "" {
+			return value
+		}
+	}
+	return ""
 }
 
 type tokenResponse struct {
@@ -534,7 +584,7 @@ func (s *AuthStore) requestRefresh(refreshToken, reason string) (tokenResponse, 
 		return tokenResponse{}, &refreshFailure{status: resp.StatusCode, code: code, err: refreshUnavailable(reduced)}
 	}
 	var answer tokenResponse
-	if json.Unmarshal(payload, &answer) != nil || answer.AccessToken == "" || (answer.IDToken != "" && !decodeJWT(answer.IDToken, &map[string]any{})) {
+	if json.Unmarshal(payload, &answer) != nil || (answer.IDToken == "" && answer.AccessToken == "" && answer.RefreshToken == "") || (answer.IDToken != "" && !decodeJWT(answer.IDToken, &map[string]any{})) {
 		s.logf("refresh failed: unusable token response")
 		return tokenResponse{}, &refreshFailure{err: refreshUnavailable("unusable token response")}
 	}
@@ -581,9 +631,13 @@ func (s *AuthStore) recover(pin Identity, sent, fileRefresh string, failure *ref
 	if !reused || again {
 		return Credentials{}, errLoginExpired
 	}
-	deadline := time.Now().Add(reusedPollDuration)
-	for time.Now().Before(deadline) {
-		time.Sleep(reusedPollInterval)
+	deadline := s.now().Add(reusedPollDuration)
+	for s.now().Before(deadline) {
+		select {
+		case <-s.ctx.Done():
+			return Credentials{}, refreshUnavailable("shutting down")
+		case <-time.After(reusedPollInterval):
+		}
 		st, err := s.load(true)
 		if err != nil {
 			return Credentials{}, err
@@ -628,24 +682,19 @@ func (s *AuthStore) dropPending() {
 	s.mu.Unlock()
 }
 
-func (s *AuthStore) persist(pin Identity, p *pendingTokens) (*authState, error) {
-	st, err := s.persistLocked(pin, p)
+func (s *AuthStore) persist(base *authState, p *pendingTokens) (*authState, bool) {
+	st, err := s.persistLocked(p)
 	if err == nil {
-		return st, nil
-	}
-	var apiErr *APIError
-	if errors.As(err, &apiErr) {
-		return nil, err
+		return st, false
 	}
 	s.logf("persist failed, keeping rotated tokens in memory: %v", err)
 	s.mu.Lock()
 	s.pending = p
-	current := s.state
 	s.mu.Unlock()
-	return current.with(p), nil
+	return base.with(p), true
 }
 
-func (s *AuthStore) persistLocked(pin Identity, p *pendingTokens) (*authState, error) {
+func (s *AuthStore) persistLocked(p *pendingTokens) (*authState, error) {
 	lock, err := s.lock()
 	if err != nil {
 		return nil, err
@@ -655,10 +704,7 @@ func (s *AuthStore) persistLocked(pin Identity, p *pendingTokens) (*authState, e
 	if err != nil {
 		return nil, err
 	}
-	if st.identity != pin {
-		return nil, errAccountChanged
-	}
-	if st.access != p.baseAccess || st.refresh != p.baseRefresh {
+	if !p.basedOn(st) {
 		s.dropPending()
 		return st, nil
 	}
@@ -669,7 +715,9 @@ func (s *AuthStore) persistLocked(pin Identity, p *pendingTokens) (*authState, e
 	if p.idToken != "" {
 		tokens = tokens.set("id_token", jsonString(p.idToken))
 	}
-	tokens = tokens.set("access_token", jsonString(p.access))
+	if p.access != "" {
+		tokens = tokens.set("access_token", jsonString(p.access))
+	}
 	if p.refresh != "" {
 		tokens = tokens.set("refresh_token", jsonString(p.refresh))
 	}
@@ -687,7 +735,9 @@ func (s *AuthStore) persistLocked(pin Identity, p *pendingTokens) (*authState, e
 
 func (st *authState) with(p *pendingTokens) *authState {
 	next := *st
-	next.access = p.access
+	if p.access != "" {
+		next.access = p.access
+	}
 	if p.refresh != "" {
 		next.refresh = p.refresh
 	}
@@ -699,21 +749,26 @@ func (st *authState) with(p *pendingTokens) *authState {
 }
 
 func (s *AuthStore) lock() (*os.File, error) {
-	file, err := os.OpenFile(filepath.Join(s.home, "auth.lock"), os.O_RDWR|os.O_CREATE, 0o600)
+	file, err := os.OpenFile(s.lockPath(), os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return nil, err
 	}
 	for {
-		err = syscall.Flock(int(file.Fd()), syscall.LOCK_EX)
-		if err != syscall.EINTR {
-			break
+		err = syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return file, nil
+		}
+		if err != syscall.EWOULDBLOCK && err != syscall.EINTR {
+			file.Close()
+			return nil, err
+		}
+		select {
+		case <-s.ctx.Done():
+			file.Close()
+			return nil, s.ctx.Err()
+		case <-time.After(lockRetryInterval):
 		}
 	}
-	if err != nil {
-		file.Close()
-		return nil, err
-	}
-	return file, nil
 }
 
 func unlock(file *os.File) {
@@ -738,11 +793,22 @@ func resolveAuthFile(path string) (string, error) {
 			return "", err
 		}
 		if !filepath.IsAbs(target) {
-			target = filepath.Join(filepath.Dir(path), target)
+			target = parentDir(path) + string(os.PathSeparator) + target
 		}
 		path = target
 	}
 	return "", errors.New("too many auth.json symlinks")
+}
+
+func parentDir(path string) string {
+	i := strings.LastIndexByte(path, os.PathSeparator)
+	switch {
+	case i < 0:
+		return "."
+	case i == 0:
+		return string(os.PathSeparator)
+	}
+	return path[:i]
 }
 
 func (s *AuthStore) replaceable() bool {
@@ -770,7 +836,7 @@ func replaceFile(path string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(target), ".auth-")
+	tmp, err := os.CreateTemp(parentDir(target), ".auth-")
 	if err != nil {
 		return err
 	}
