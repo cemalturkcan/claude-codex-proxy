@@ -579,6 +579,9 @@ func (s *responseStream) item(ev backendEvent, id, kind string) *outputItem {
 		it = s.byID[id]
 	}
 	identified := ev.OutputIndex != nil || id != ""
+	if it == nil && !identified && s.open != nil && s.open.kind == kind {
+		it = s.open
+	}
 	if it == nil && s.anonymous != nil && (!identified || s.anonymous.kind == kind) {
 		it = s.anonymous
 	}

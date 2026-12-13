@@ -562,6 +562,9 @@ func (x *exchange) step(body []byte) (streamState, *responseStream, error) {
 		stream, err = x.g.backend.Open(x.ctx, x.pin, x.ids, x.shape.Lite, body, x.g.idle)
 		return err
 	})
+	if stream != nil {
+		defer stream.close()
+	}
 	if err != nil {
 		var failure *backendFailure
 		if errors.As(err, &failure) && refreshesModels(failure) {
@@ -569,7 +572,6 @@ func (x *exchange) step(body []byte) (streamState, *responseStream, error) {
 		}
 		return streaming, nil, err
 	}
-	defer stream.close()
 	rs := newResponseStream(x.sink, x.account, x.req.Model)
 	state, err := x.consume(stream, rs)
 	return state, rs, err

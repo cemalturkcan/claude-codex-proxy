@@ -171,3 +171,15 @@ func TestStreamLogsAnUnknownRemovalReasonAsOther(t *testing.T) {
 		t.Fatal(logs)
 	}
 }
+
+func TestStreamDeltaWithoutIdentityJoinsTheOpenMessage(t *testing.T) {
+	_, body := streamOf(t,
+		itemAdded(0, `{"id":"msg_1","type":"message","role":"assistant","content":[]}`),
+		`{"type":"response.output_text.delta","delta":"Hel"}`,
+		itemDone(0, backendMessage("msg_1", "Hello")),
+		completedEvent(""))
+	wantEvents(t, body,
+		messageStart("msg_TEST2"),
+		textStart(0), textDeltaOut(0, "Hel"), textDeltaOut(0, "lo"), blockStop(0),
+		messageDelta("end_turn", usage300), messageStop)
+}

@@ -19,6 +19,7 @@ func staged(release <-chan struct{}, first []string, rest ...string) func(http.R
 			return
 		}
 		sse(rest...)(w, r)
+		<-r.Context().Done()
 	}
 }
 
