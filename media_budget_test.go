@@ -115,6 +115,15 @@ func TestBudgetCoverageIsInTheToolOutput(t *testing.T) {
 	}
 }
 
+func TestBudgetCoverageStopsAtTheEndOfTheSound(t *testing.T) {
+	mediaEnv(t)
+	path := mediaFixture(t, "clip.mp4", "-f", "lavfi", "-i", "testsrc2=size=32x24:rate=1:duration=1560", "-f", "lavfi", "-i", "sine=sample_rate=8000:duration=1500", "-c:v", "mpeg4")
+	input := mediaInput(t, listenRequest(t, mark(t, "listen", path)))
+	if output := toolOutputText(t, input); output != "Media attached below. Audio covers 00:00-19:50 of 25:00; call again with start=1190 for a later part." {
+		t.Fatal(output)
+	}
+}
+
 func TestBudgetNotesThePartiallyOmittedRecordingOnce(t *testing.T) {
 	mediaEnv(t)
 	input := mediaInput(t, listenRequest(t, mark(t, "listen", toneFixture(t, 1500))))

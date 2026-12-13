@@ -308,7 +308,7 @@ func expandMedia(ctx context.Context, marker string) ([]Object, error) {
 	}
 	key := record.key()
 	entry := filepath.Join(cache, key)
-	if items, ok := loadExpansion(entry); ok {
+	if items, ok := record.loadExpansion(entry); ok {
 		return items, nil
 	}
 	return shareExpansion(ctx, key, func(ctx context.Context) ([]Object, error) {
@@ -316,11 +316,16 @@ func expandMedia(ctx context.Context, marker string) ([]Object, error) {
 	})
 }
 
-func loadExpansion(entry string) ([]Object, bool) {
+func (r *mediaRecord) loadExpansion(entry string) ([]Object, bool) {
 	data, err := os.ReadFile(filepath.Join(entry, "items.json"))
 	var items []Object
 	if err != nil || json.Unmarshal(data, &items) != nil {
 		return nil, false
+	}
+	for _, item := range items {
+		if item["type"] == "audio" {
+			item["duration"] = r.soundEnd()
+		}
 	}
 	now := time.Now()
 	os.Chtimes(entry, now, now)
@@ -393,7 +398,7 @@ func shareExpansion(ctx context.Context, key string, run func(context.Context) (
 
 func expandRecord(ctx context.Context, record *mediaRecord, cache, key string) ([]Object, error) {
 	entry := filepath.Join(cache, key)
-	if items, ok := loadExpansion(entry); ok {
+	if items, ok := record.loadExpansion(entry); ok {
 		return items, nil
 	}
 	tmp, err := os.MkdirTemp(cache, "."+key+"-")
@@ -406,7 +411,7 @@ func expandRecord(ctx context.Context, record *mediaRecord, cache, key string) (
 	}
 	if err != nil {
 		os.RemoveAll(tmp)
-		if cached, ok := loadExpansion(entry); ok && ctx.Err() == nil {
+		if cached, ok := record.loadExpansion(entry); ok && ctx.Err() == nil {
 			return cached, nil
 		}
 		return nil, err
@@ -415,9 +420,7 @@ func expandRecord(ctx context.Context, record *mediaRecord, cache, key string) (
 }
 
 func expandVerified(ctx context.Context, record *mediaRecord, dir string) ([]Object, error) {
-	path := filepath.Join(dir, "source")
-	source, err := verifiedCopy(record, path)
-	defer os.Remove(path)
+	source, err := verifiedCopy(record, filepath.Join(dir, "source"))
 	if err != nil {
 		return nil, err
 	}
@@ -436,6 +439,10 @@ func verifiedCopy(record *mediaRecord, path string) (*os.File, error) {
 	}
 	copied, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
+		return nil, err
+	}
+	if err := os.Remove(path); err != nil {
+		copied.Close()
 		return nil, err
 	}
 	h := sha256.New()
@@ -533,7 +540,7 @@ func audioParts(ctx context.Context, f *os.File, record *mediaRecord, dir string
 			items = append(items, Object{"type": "text", "text": fmt.Sprintf("Audio part %d/%d, starts at %s", i+1, len(rows), mediaClock(start))})
 		}
 		audio := mediaData("audio", "audio/mpeg", data)
-		audio["start"], audio["seconds"], audio["duration"] = start, seconds, record.Duration
+		audio["start"], audio["seconds"], audio["duration"] = start, seconds, record.soundEnd()
 		items = append(items, audio)
 	}
 	return items, nil

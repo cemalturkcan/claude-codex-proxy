@@ -199,6 +199,31 @@ func TestDeletedSourceWithCacheEntryIsServed(t *testing.T) {
 	}
 }
 
+func TestCachedAudioUsesTheSoundDurationWithoutTheSource(t *testing.T) {
+	mediaEnv(t)
+	path := shortSoundVideo(t)
+	marker := mark(t, "watch", path)
+	record, err := loadMediaRecord(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache, err := mediaCacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := expanded(t, marker)
+	itemsOf(items, "audio")[0]["duration"] = record.Duration
+	if err := os.WriteFile(filepath.Join(cache, record.key(), "items.json"), encodeJSON(items), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path, path+".offline"); err != nil {
+		t.Fatal(err)
+	}
+	if duration := itemsOf(expanded(t, marker), "audio")[0]["duration"]; duration != 1.0 {
+		t.Fatalf("cached audio duration: %v", duration)
+	}
+}
+
 func TestDeletedSourceWithoutCacheEntryIsUnavailable(t *testing.T) {
 	mediaEnv(t)
 	path := toneFixture(t, 1)
@@ -287,6 +312,27 @@ func TestRewriteDuringConversionKeepsTheVerifiedRecording(t *testing.T) {
 	if got := string(encodeJSON(expanded(t, marker))); got != want {
 		t.Fatal("the cache holds other content under the recorded digest")
 	}
+}
+
+func TestExpansionLeavesNoSourceCopyDuringConversion(t *testing.T) {
+	mediaEnv(t)
+	marker := mark(t, "listen", toneFixture(t, 1))
+	cache, err := mediaCacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := mediaExec
+	t.Cleanup(func() { mediaExec = original })
+	mediaExec = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		if name == "ffmpeg" {
+			copies, err := filepath.Glob(filepath.Join(cache, "*", "source"))
+			if err != nil || len(copies) != 0 {
+				t.Errorf("named source copies during conversion: %v, %v", copies, err)
+			}
+		}
+		return original(ctx, name, args...)
+	}
+	expanded(t, marker)
 }
 
 func TestExpansionEntryHoldsNoSourceCopy(t *testing.T) {
