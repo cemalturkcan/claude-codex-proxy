@@ -85,10 +85,35 @@ type Gateway struct {
 }
 
 type flight struct {
+	reservation
 	done   chan struct{}
 	taken  chan struct{}
 	result *bufferedResponse
 	ok     bool
+}
+
+type reservation struct{ busy chan struct{} }
+
+func (r *reservation) claim() <-chan struct{} {
+	if r.busy != nil {
+		return r.busy
+	}
+	r.busy = make(chan struct{})
+	return nil
+}
+
+func (r *reservation) release() {
+	close(r.busy)
+	r.busy = nil
+}
+
+func finished(c chan struct{}) bool {
+	select {
+	case <-c:
+		return true
+	default:
+		return false
+	}
 }
 
 type bufferedResponse struct {
@@ -128,12 +153,19 @@ type requestKey struct {
 }
 
 type recalled struct {
+	reservation
 	at    time.Time
 	reply failureReply
 }
 
 func NewGateway(ctx context.Context, auth *AuthStore, backend *Backend, expand mediaExpander) *Gateway {
-	return &Gateway{ctx: ctx, auth: auth, backend: backend, expand: expand, clock: realClock{}, idle: defaultIdle, newID: randomID, logger: log.Default(), limits: map[Identity]time.Time{}, recalls: map[requestKey]*recalled{}, flights: map[requestKey]*flight{}}
+	g := &Gateway{ctx: ctx, auth: auth, backend: backend, expand: expand, clock: realClock{}, idle: defaultIdle, newID: randomID, logger: log.Default(), limits: map[Identity]time.Time{}, recalls: map[requestKey]*recalled{}, flights: map[requestKey]*flight{}}
+	context.AfterFunc(ctx, func() {
+		g.mu.Lock()
+		clear(g.recalls)
+		g.mu.Unlock()
+	})
+	return g
 }
 
 func writeJSON(w http.ResponseWriter, status int, body []byte) error {
@@ -242,8 +274,11 @@ func (g *Gateway) messages(w http.ResponseWriter, r *http.Request, parsed parsed
 	defer x.stopTimers()
 	err := pinErr
 	key := requestKey{x.pin, x.ids.Thread, parsed.hash}
+	g.mu.Lock()
+	g.expireRecalls()
+	g.mu.Unlock()
 	if err == nil {
-		if !req.Stream && g.deliverRecalled(w, key) {
+		if !req.Stream && g.deliverRecalled(ctx, w, key) {
 			return
 		}
 		if until, limited := g.limitedUntil(x.pin); limited {
@@ -277,47 +312,88 @@ func (g *Gateway) messages(w http.ResponseWriter, r *http.Request, parsed parsed
 func (g *Gateway) remember(key requestKey, reply failureReply) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.expireRecalls()
+	g.recalls[key] = &recalled{at: g.clock.Now(), reply: reply}
+}
+
+func (g *Gateway) expireRecalls() {
 	now := g.clock.Now()
 	for k, entry := range g.recalls {
 		if now.Sub(entry.at) >= recallFor {
 			delete(g.recalls, k)
 		}
 	}
-	g.recalls[key] = &recalled{at: now, reply: reply}
 }
 
-func (g *Gateway) deliverRecalled(w http.ResponseWriter, key requestKey) bool {
-	g.mu.Lock()
-	entry, ok := g.recalls[key]
-	if ok && g.clock.Now().Sub(entry.at) >= recallFor {
-		delete(g.recalls, key)
-		ok = false
-	}
-	g.mu.Unlock()
-	if !ok {
-		return false
-	}
-	if writeReply(w, entry.reply) == nil && http.NewResponseController(w).Flush() == nil {
+func (g *Gateway) deliverRecalled(ctx context.Context, w http.ResponseWriter, key requestKey) bool {
+	for {
 		g.mu.Lock()
-		if g.recalls[key] == entry {
-			delete(g.recalls, key)
+		g.expireRecalls()
+		entry := g.recalls[key]
+		if entry == nil {
+			g.mu.Unlock()
+			return false
 		}
+		wait := entry.claim()
 		g.mu.Unlock()
+		if wait == nil {
+			delivered := writeReply(w, entry.reply) == nil && http.NewResponseController(w).Flush() == nil
+			g.mu.Lock()
+			if delivered && g.recalls[key] == entry {
+				delete(g.recalls, key)
+			}
+			entry.release()
+			g.mu.Unlock()
+			return true
+		}
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return true
+		}
 	}
-	return true
 }
 
 func (g *Gateway) detached(w http.ResponseWriter, x *exchange, key requestKey) {
 	client := x.ctx
-	g.mu.Lock()
-	f := g.flights[key]
-	if f == nil {
-		f = &flight{done: make(chan struct{}), taken: make(chan struct{})}
-		g.flights[key] = f
-		own := *x
-		go g.fly(key, f, &own)
+	for {
+		g.mu.Lock()
+		f := g.flights[key]
+		if f == nil {
+			f = &flight{done: make(chan struct{}), taken: make(chan struct{})}
+			g.flights[key] = f
+			own := *x
+			go g.fly(key, f, &own)
+		}
+		kept := finished(f.done)
+		var wait <-chan struct{}
+		if kept {
+			wait = f.claim()
+		}
+		g.mu.Unlock()
+		switch {
+		case !kept:
+			g.attend(w, client, key, f)
+			return
+		case wait == nil:
+			delivered := f.result.writeTo(w) == nil
+			g.mu.Lock()
+			if delivered {
+				g.drop(key, f)
+			}
+			f.release()
+			g.mu.Unlock()
+			return
+		}
+		select {
+		case <-wait:
+		case <-client.Done():
+			return
+		}
 	}
-	g.mu.Unlock()
+}
+
+func (g *Gateway) attend(w http.ResponseWriter, client context.Context, key requestKey, f *flight) {
 	select {
 	case <-f.done:
 		if f.result.writeTo(w) == nil && f.ok {
@@ -331,6 +407,10 @@ func (g *Gateway) detached(w http.ResponseWriter, x *exchange, key requestKey) {
 func (g *Gateway) take(key requestKey, f *flight) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.drop(key, f)
+}
+
+func (g *Gateway) drop(key requestKey, f *flight) {
 	if g.flights[key] == f {
 		delete(g.flights, key)
 		close(f.taken)

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -363,5 +364,136 @@ func TestNothingIsWrittenAfterTheClientLeft(t *testing.T) {
 	p.cancel()
 	if body := p.finish(t).Body.String(); body != "" {
 		t.Fatalf("written after the client left: %q", body)
+	}
+}
+
+type failedFlush struct{ *httptest.ResponseRecorder }
+
+func (w failedFlush) FlushError() error { return io.ErrClosedPipe }
+
+type gatedFlush struct {
+	*httptest.ResponseRecorder
+	once             sync.Once
+	started, release chan struct{}
+	err              error
+}
+
+func newGatedFlush(err error) *gatedFlush {
+	return &gatedFlush{ResponseRecorder: httptest.NewRecorder(), started: make(chan struct{}), release: make(chan struct{}), err: err}
+}
+
+func (w *gatedFlush) FlushError() error {
+	w.once.Do(func() { close(w.started) })
+	<-w.release
+	return w.err
+}
+
+func (e *testGatewayEnv) heldDelivery(t *testing.T, w *gatedFlush, body string, headers ...string) chan struct{} {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		e.gateway.ServeHTTP(w, loopRequest(body, headers...))
+		close(done)
+	}()
+	select {
+	case <-w.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("delivery did not reach its flush")
+	}
+	return done
+}
+
+var freshText = sse(itemDone(0, backendMessage("msg_1", "fresh")), completedEvent(""))
+
+func TestRememberedFailureIsReservedByOneLaterRequest(t *testing.T) {
+	env := newTestEnv(t, committedOverflow, okText)
+	env.postLoop(t, engineStream)
+	first := newGatedFlush(nil)
+	done := env.heldDelivery(t, first, engineDuplicate)
+	second := env.start(engineDuplicate)
+	time.Sleep(100 * time.Millisecond)
+	close(first.release)
+	<-done
+	if w := second.finish(t); w.Code != 200 {
+		t.Fatalf("second duplicate got %d", w.Code)
+	}
+}
+
+func TestRememberedFailureGoesToTheWaitingRequestWhenAFlushFails(t *testing.T) {
+	env := newTestEnv(t, committedOverflow)
+	env.postLoop(t, engineStream)
+	first := newGatedFlush(io.ErrClosedPipe)
+	done := env.heldDelivery(t, first, engineDuplicate)
+	second := env.start(engineDuplicate)
+	time.Sleep(100 * time.Millisecond)
+	close(first.release)
+	<-done
+	if w := second.finish(t); w.Code != 400 {
+		t.Fatalf("second duplicate got %d", w.Code)
+	}
+}
+
+func TestRememberedFailureSurvivesAFailedFlush(t *testing.T) {
+	env := newTestEnv(t, committedOverflow)
+	env.postLoop(t, engineStream)
+	env.gateway.ServeHTTP(failedFlush{httptest.NewRecorder()}, loopRequest(engineDuplicate))
+	if got := env.postLoop(t, engineDuplicate); got.code != 400 {
+		t.Fatalf("duplicate got %d", got.code)
+	}
+}
+
+func TestKeptDetachedResultIsReservedByOneLaterRequest(t *testing.T) {
+	env := newTestEnv(t, okText, freshText)
+	env.gateway.ServeHTTP(brokenWriter{httptest.NewRecorder()}, loopRequest(detachedBody, "x-astra-detach", "1"))
+	first := newGatedFlush(nil)
+	done := env.heldDelivery(t, first, detachedBody, "x-astra-detach", "1")
+	second := env.detach(detachedBody)
+	time.Sleep(100 * time.Millisecond)
+	close(first.release)
+	<-done
+	if body := second.finish(t).Body.String(); !strings.Contains(body, `"text":"fresh"`) {
+		t.Fatalf("second request got %s", body)
+	}
+}
+
+func TestKeptDetachedResultSurvivesAFailedFlush(t *testing.T) {
+	env := newTestEnv(t, okText, okText)
+	env.gateway.ServeHTTP(brokenWriter{httptest.NewRecorder()}, loopRequest(detachedBody, "x-astra-detach", "1"))
+	env.gateway.ServeHTTP(failedFlush{httptest.NewRecorder()}, loopRequest(detachedBody, "x-astra-detach", "1"))
+	env.detach(detachedBody).finish(t)
+	if n := len(env.codex.posts()); n != 1 {
+		t.Fatalf("%d backend requests", n)
+	}
+}
+
+func TestExpiredRememberedFailureIsSweptByOtherTraffic(t *testing.T) {
+	env := newTestEnv(t, committedOverflow, okText)
+	env.postLoop(t, engineStream)
+	env.clock.advance(recallFor)
+	env.post(t, "/v1/messages", plainRequest)
+	env.gateway.mu.Lock()
+	defer env.gateway.mu.Unlock()
+	if n := len(env.gateway.recalls); n != 0 {
+		t.Fatalf("%d remembered failures kept", n)
+	}
+}
+
+func TestShutdownClearsRememberedFailures(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	g := NewGateway(ctx, nil, nil, nil)
+	g.remember(requestKey{}, failureReply{APIError: errContradiction})
+	cancel()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		g.mu.Lock()
+		n := len(g.recalls)
+		g.mu.Unlock()
+		if n == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d remembered failures kept after shutdown", n)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
