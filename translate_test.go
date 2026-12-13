@@ -88,3 +88,20 @@ func TestUnsupportedInput(t *testing.T) {
 		t.Fatal("expected a document error")
 	}
 }
+
+func TestAudioHistory(t *testing.T) {
+	var req Request
+	if err := json.Unmarshal([]byte(`{"messages":[{"role":"assistant","content":[{"type":"tool_use","name":"mcp__astra-media__listen","id":"A","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"A","content":"reference"}]},{"role":"assistant","content":"Ready."},{"role":"user","content":"What did you hear?"}]}`), &req); err != nil {
+		t.Fatal(err)
+	}
+	turn, err := translate(context.Background(), req, func(context.Context, string, string) ([]Object, error) {
+		return []Object{{"type": "audio", "url": "data:audio/mpeg;base64,YQ=="}}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := Object{"type": "message", "role": "user", "content": []Object{{"type": "input_audio", "audio_url": "data:audio/mpeg;base64,YQ=="}}}
+	if !reflect.DeepEqual(turn.History[2], expected) {
+		t.Fatal(turn.History)
+	}
+}

@@ -167,7 +167,20 @@ func translate(ctx context.Context, req Request, expand mediaExpander) (Turn, er
 					return turn, err
 				}
 				turn.History = append(turn.History, Object{"type": "function_call_output", "call_id": b.ToolID, "output": output})
-				turn.Input = append(turn.Input, media...)
+				if current {
+					turn.Input = append(turn.Input, media...)
+				} else {
+					for _, input := range media {
+						switch input["type"] {
+						case "text":
+							parts = append(parts, Object{"type": "input_text", "text": input["text"]})
+						case "image":
+							parts = append(parts, Object{"type": "input_image", "image_url": input["url"]})
+						case "audio":
+							parts = append(parts, Object{"type": "input_audio", "audio_url": input["url"]})
+						}
+					}
+				}
 			case "thinking", "redacted_thinking":
 			default:
 				return turn, fmt.Errorf("unsupported content block %q", b.Type)
@@ -198,14 +211,17 @@ func toolResult(ctx context.Context, b block, name string, current bool, expand 
 		case "text":
 			text := item.Text
 			if !b.IsError && (name == "mcp__astra-media__listen" || name == "mcp__astra-media__watch") {
-				if current {
-					inputs, err := expand(ctx, name, text)
-					if err != nil {
-						return nil, nil, err
-					}
-					media = append(media, inputs...)
+				inputs, err := expand(ctx, name, text)
+				if err != nil && current {
+					return nil, nil, err
 				}
-				text = "Media attachment provided with the tool result."
+				if err != nil {
+					text = "Previous attachment unavailable."
+				}
+				if len(inputs) > 0 {
+					media = append(media, inputs...)
+					text = "Media attachment provided with the tool result."
+				}
 			}
 			output = append(output, Object{"type": "input_text", "text": text})
 		case "image":

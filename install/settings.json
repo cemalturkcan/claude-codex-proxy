@@ -1,0 +1,11 @@
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "http://127.0.0.1:18463",
+    "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "828400"
+  },
+  "modelPicker": {
+    "options": [
+      { "model": "gpt-6.3-astra", "label": "GPT-6.3 Astra" }
+    ]
+  }
+}

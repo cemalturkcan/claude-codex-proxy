@@ -1,0 +1,10 @@
+[Unit]
+Description=Local Claude Code gateway to Codex
+
+[Service]
+ExecStart=%h/code/claude-codex-proxy/claude-codex-proxy
+Restart=on-failure
+UMask=0077
+
+[Install]
+WantedBy=default.target
