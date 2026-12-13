@@ -370,11 +370,16 @@ func engineRequest(t *testing.T, name string) Request {
 
 func engineInput(t *testing.T, name string) []json.RawMessage {
 	t.Helper()
-	tr, err := translate(context.Background(), engineRequest(t, name), testAccount, true, nil)
+	req := engineRequest(t, name)
+	tr, err := translate(context.Background(), req, testAccount, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return tr.Input
+	var sent struct{ Input []json.RawMessage }
+	if err := json.Unmarshal(requestBody(req.Model, modelShape{Slug: req.Model, Lite: true, Summary: true, Verbosity: "low"}, tr, tr.Input, "00000000-0000-5000-8000-000000000000"), &sent); err != nil {
+		t.Fatal(err)
+	}
+	return sent.Input
 }
 
 func TestGoldenTranslations(t *testing.T) {

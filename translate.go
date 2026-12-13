@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -44,9 +45,48 @@ func blocks(raw json.RawMessage) ([]block, error) {
 		}
 		return []block{{Type: "text", Text: s}}, nil
 	}
-	var items []block
-	err := json.Unmarshal(raw, &items)
-	return items, err
+	var items []json.RawMessage
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil, err
+	}
+	out := make([]block, 0, len(items))
+	for _, item := range items {
+		b, err := decodeBlock(item)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, nil
+}
+
+var blockFields = map[string][]string{
+	"text": {"text"}, "image": {"source"}, "document": {"source"}, "thinking": {"thinking", "signature"},
+	"tool_use": {"id", "name", "input"}, "server_tool_use": {"id", "name", "input"},
+	"tool_result": {"tool_use_id", "content", "is_error"}, "tool_reference": {"tool_name"}, "tool_addition": {"tool"},
+}
+
+func decodeBlock(raw json.RawMessage) (block, error) {
+	var b block
+	fields, ok := exactObject(raw)
+	if !ok || !fields.decode("type", &b.Type) {
+		return b, errInvalidBlock
+	}
+	names := blockFields[b.Type]
+	if names == nil && serverToolResult.MatchString(b.Type) {
+		names = []string{"tool_use_id", "content"}
+	}
+	targets := map[string]any{
+		"text": &b.Text, "source": &b.Source, "thinking": &b.Thinking, "signature": &b.Signature, "id": &b.ID,
+		"name": &b.Name, "input": &b.Input, "tool_use_id": &b.ToolID, "content": &b.Content, "is_error": &b.IsError,
+		"tool_name": &b.ToolName, "tool": &b.Tool,
+	}
+	for _, name := range names {
+		if !fields.decode(name, targets[name]) {
+			return b, errInvalidBlock
+		}
+	}
+	return b, nil
 }
 
 type textPart struct {
@@ -112,6 +152,7 @@ const (
 )
 
 var (
+	errInvalidBlock  = errors.New("invalid content block")
 	toolNamePattern  = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 	identityLines    = []string{"You are a Claude agent, built on Anthropic's Claude Agent SDK.", "You are Claude Code, Anthropic's official CLI for Claude."}
 	efforts          = []string{"low", "medium", "high", "xhigh", "max"}
@@ -129,17 +170,20 @@ type translation struct {
 }
 
 type translator struct {
-	ctx      context.Context
-	model    string
-	account  string
-	lite     bool
-	expand   mediaExpander
-	out      translation
-	defs     map[string]json.RawMessage
-	order    []string
-	announce map[int][]string
-	pending  []block
-	server   map[string]string
+	ctx       context.Context
+	model     string
+	account   string
+	lite      bool
+	expand    mediaExpander
+	out       translation
+	defs      map[string]json.RawMessage
+	order     []string
+	announce  map[int][]string
+	announced map[string]bool
+	later     []string
+	results   map[string][]int
+	pending   []block
+	server    map[string]string
 }
 
 func invalidRequest(format string, args ...any) *APIError {
@@ -150,12 +194,17 @@ func assistantTextItem(text, phase string) json.RawMessage {
 	return encodeJSON(messageItem{Type: "message", Role: "assistant", Content: []any{textPart{"output_text", text}}, Phase: phase})
 }
 
+func inputItem(item json.RawMessage) json.RawMessage {
+	return redactMedia(item)
+}
+
 func additionalTools(defs []json.RawMessage) json.RawMessage {
 	return encodeJSON(additionalToolsItem{Type: "additional_tools", Role: "developer", Tools: []namespaceTool{{Type: "namespace", Name: "functions", Description: "", Tools: defs}}})
 }
 
 func translate(ctx context.Context, req Request, account string, lite bool, expand mediaExpander) (translation, error) {
-	t := &translator{ctx: ctx, model: req.Model, account: account, lite: lite, expand: expand, defs: map[string]json.RawMessage{}, announce: map[int][]string{}, server: map[string]string{}}
+	t := &translator{ctx: ctx, model: req.Model, account: account, lite: lite, expand: expand, defs: map[string]json.RawMessage{},
+		announce: map[int][]string{}, announced: map[string]bool{}, results: map[string][]int{}, server: map[string]string{}}
 	if err := t.options(req); err != nil {
 		return translation{}, err
 	}
@@ -170,7 +219,10 @@ func translate(ctx context.Context, req Request, account string, lite bool, expa
 			return translation{}, err
 		}
 	}
-	t.flushPending(nil)
+	if _, _, err := t.answerCalls(len(req.Messages), nil); err != nil {
+		return translation{}, err
+	}
+	t.emitTools(t.later)
 	return t.out, nil
 }
 
@@ -232,6 +284,9 @@ func (t *translator) tools(req Request) error {
 			case b.Type == "tool_addition" && msg.Role == "system":
 				added[b.Tool.Name] = true
 			case b.Type == "tool_result":
+				if msg.Role == "user" {
+					t.results[b.ToolID] = append(t.results[b.ToolID], i)
+				}
 				parts, _ := blocks(b.Content)
 				for _, p := range parts {
 					if p.Type == "tool_reference" {
@@ -286,7 +341,7 @@ func toolSearchNames(raw json.RawMessage) []string {
 }
 
 func (t *translator) emit(item json.RawMessage) {
-	t.out.Input = append(t.out.Input, redactMedia(item))
+	t.out.Input = append(t.out.Input, inputItem(item))
 }
 
 func (t *translator) emitTools(names []string) {
@@ -312,7 +367,7 @@ func (t *translator) system(raw json.RawMessage) error {
 	var texts []string
 	for _, b := range items {
 		text := strings.TrimSpace(b.Text)
-		if b.Type != "text" || strings.HasPrefix(text, "x-anthropic-billing-header") || slices.Contains(identityLines, text) {
+		if b.Type != "text" || b.Text == "" || strings.HasPrefix(text, "x-anthropic-billing-header") || slices.Contains(identityLines, text) {
 			continue
 		}
 		texts = append(texts, b.Text)
@@ -330,11 +385,17 @@ func (t *translator) message(index int, msg Message) error {
 	}
 	switch msg.Role {
 	case "system":
-		t.systemMessage(items)
+		return t.systemMessage(items)
 	case "assistant":
-		t.flushPending(nil)
+		if _, _, err := t.answerCalls(index, nil); err != nil {
+			return err
+		}
 		t.assistant(items)
-		t.emitTools(t.announce[index])
+		if len(t.pending) > 0 {
+			t.later = append(t.later, t.announce[index]...)
+		} else {
+			t.emitTools(t.announce[index])
+		}
 	case "user":
 		return t.user(index, items)
 	default:
@@ -343,7 +404,7 @@ func (t *translator) message(index int, msg Message) error {
 	return nil
 }
 
-func (t *translator) systemMessage(items []block) {
+func (t *translator) systemMessage(items []block) error {
 	var parts []any
 	flush := func() {
 		if len(parts) > 0 {
@@ -354,17 +415,30 @@ func (t *translator) systemMessage(items []block) {
 	for _, b := range items {
 		switch b.Type {
 		case "text":
-			parts = append(parts, textPart{"input_text", b.Text})
+			parts = appendText(parts, b.Text)
 		case "tool_addition":
 			flush()
-			if usableTool(b.Tool) && t.define(b.Tool) == nil {
-				t.emitTools([]string{b.Tool.Name})
+			if !usableTool(b.Tool) || t.announced[b.Tool.Name] {
+				continue
 			}
+			if err := t.define(b.Tool); err != nil {
+				return err
+			}
+			t.announced[b.Tool.Name] = true
+			t.emitTools([]string{b.Tool.Name})
 		default:
 			parts = append(parts, textPart{"input_text", omitted(b.Type)})
 		}
 	}
 	flush()
+	return nil
+}
+
+func appendText(parts []any, text string) []any {
+	if text == "" {
+		return parts
+	}
+	return append(parts, textPart{"input_text", text})
 }
 
 func omitted(kind string) string {
@@ -372,6 +446,7 @@ func omitted(kind string) string {
 }
 
 func (t *translator) assistant(items []block) {
+	items = slices.DeleteFunc(items, func(b block) bool { return b.Type == "text" && b.Text == "" })
 	hasCall := slices.ContainsFunc(items, func(b block) bool { return b.Type == "tool_use" })
 	for i, b := range items {
 		switch {
@@ -428,10 +503,21 @@ func carrierItem(signature, account, model string) (json.RawMessage, bool) {
 	if json.Unmarshal(data, &carrier) != nil || carrier.V != 1 || carrier.A != account || carrier.M != model {
 		return nil, false
 	}
-	var item struct {
-		Type string `json:"type"`
+	members, err := parseJSONObject(carrier.I)
+	if err != nil {
+		return nil, false
 	}
-	if len(carrier.I) == 0 || carrier.I[0] != '{' || json.Unmarshal(carrier.I, &item) != nil || item.Type != "reasoning" {
+	types := 0
+	for _, m := range members {
+		if !strings.EqualFold(m.Key, "type") {
+			continue
+		}
+		if kind, ok := textOf(m.Value); m.Key != "type" || !ok || kind != "reasoning" {
+			return nil, false
+		}
+		types++
+	}
+	if types != 1 {
 		return nil, false
 	}
 	return carrier.I, true
@@ -443,6 +529,13 @@ func carrierSignature(account, model string, item json.RawMessage) string {
 }
 
 func serverResultText(b block) string {
+	if text := serverResultBody(b); text != "" {
+		return text
+	}
+	return "[" + b.Type + " omitted]"
+}
+
+func serverResultBody(b block) string {
 	var result struct {
 		Type       string  `json:"type"`
 		ErrorCode  string  `json:"error_code"`
@@ -453,7 +546,7 @@ func serverResultText(b block) string {
 		Content    block   `json:"content"`
 		References []block `json:"tool_references"`
 	}
-	if len(b.Content) > 0 && b.Content[0] == '[' {
+	if b.Type == "web_search_tool_result" && len(b.Content) > 0 && b.Content[0] == '[' {
 		var results []struct{ Title, URL string }
 		json.Unmarshal(b.Content, &results)
 		var lines []string
@@ -488,37 +581,34 @@ func serverResultText(b block) string {
 		}
 		return strings.Join(names, "\n")
 	}
-	if texts := textFields(b.Content); len(texts) > 0 {
-		return strings.Join(texts, "\n")
-	}
-	return "[" + b.Type + " omitted]"
+	return strings.Join(textFields(b.Content), "\n")
 }
 
 func textFields(raw json.RawMessage) []string {
-	var value any
-	if json.Unmarshal(raw, &value) != nil {
-		return nil
-	}
 	var texts []string
-	var walk func(any)
-	walk = func(v any) {
-		switch v := v.(type) {
-		case map[string]any:
-			if text, ok := v["text"].(string); ok {
-				texts = append(texts, text)
-			}
-			for key, child := range v {
-				if key != "text" && key != "encrypted_content" {
-					walk(child)
+	var walk func(json.RawMessage)
+	walk = func(raw json.RawMessage) {
+		if members, err := parseJSONObject(raw); err == nil {
+			for _, m := range members {
+				if text, ok := textOf(m.Value); ok && m.Key == "text" {
+					texts = append(texts, text)
 				}
 			}
-		case []any:
-			for _, child := range v {
-				walk(child)
+			for _, m := range members {
+				if m.Key != "text" && m.Key != "encrypted_content" {
+					walk(m.Value)
+				}
+			}
+			return
+		}
+		var items []json.RawMessage
+		if json.Unmarshal(raw, &items) == nil {
+			for _, item := range items {
+				walk(item)
 			}
 		}
 	}
-	walk(value)
+	walk(raw)
 	return texts
 }
 
@@ -539,27 +629,25 @@ func (t *translator) user(index int, items []block) error {
 				results[b.ToolID] = b
 			}
 		case "text":
-			parts = append(parts, textPart{"input_text", b.Text})
+			parts = appendText(parts, b.Text)
 		case "image":
 			parts = append(parts, imageInput(b))
 		case "document":
-			parts = append(parts, textPart{"input_text", documentText(b)})
+			parts = appendText(parts, documentText(b))
 		default:
 			parts = append(parts, textPart{"input_text", omitted(b.Type)})
 		}
 	}
-	media, err := t.flushPending(func(call block) (any, []any, bool, error) {
-		result, ok := results[call.ID]
-		if !ok {
-			return nil, nil, false, nil
-		}
-		output, media, err := t.toolOutput(result, call)
-		return output, media, true, err
-	})
+	media, answered, err := t.answerCalls(index, results)
 	if err != nil {
 		return err
 	}
-	t.emitTools(t.announce[index])
+	names := t.announce[index]
+	if answered && len(t.later) > 0 {
+		names = t.ordered(append(t.later, names...))
+		t.later = nil
+	}
+	t.emitTools(names)
 	if len(media) > 0 {
 		t.emit(encodeJSON(messageItem{Type: "message", Role: "user", Content: media}))
 	}
@@ -569,31 +657,47 @@ func (t *translator) user(index int, items []block) error {
 	return nil
 }
 
-func (t *translator) flushPending(answer func(block) (any, []any, bool, error)) ([]any, error) {
+func (t *translator) answerCalls(index int, results map[string]block) ([]any, bool, error) {
 	var media []any
+	var kept []block
+	answered := false
 	for _, call := range t.pending {
 		var output any = "(interrupted before a result)"
-		if answer != nil {
-			result, attached, ok, err := answer(call)
+		if result, ok := results[call.ID]; ok {
+			out, attached, err := t.toolOutput(result, call)
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
-			if ok {
-				output = result
-				media = append(media, attached...)
-			}
+			output, media = out, append(media, attached...)
+		} else if slices.ContainsFunc(t.results[call.ID], func(at int) bool { return at > index }) {
+			kept = append(kept, call)
+			continue
 		}
+		answered = true
 		t.emit(encodeJSON(functionOutputItem{Type: "function_call_output", CallID: call.ID, Output: output}))
 	}
-	t.pending = nil
-	return media, nil
+	t.pending = kept
+	return media, answered, nil
+}
+
+func (t *translator) ordered(names []string) []string {
+	var out []string
+	for _, name := range t.order {
+		if slices.Contains(names, name) {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 func imageInput(b block) any {
-	if b.Source.Type == "url" {
+	switch {
+	case b.Source.Type == "url":
 		return textPart{"input_text", "[image at " + b.Source.URL + " not loaded]"}
+	case b.Source.Type == "base64" && b.Source.Data != "":
+		return imagePart{"input_image", "data:" + b.Source.MediaType + ";base64," + b.Source.Data}
 	}
-	return imagePart{"input_image", "data:" + b.Source.MediaType + ";base64," + b.Source.Data}
+	return textPart{"input_text", "[image omitted]"}
 }
 
 func (t *translator) toolOutput(b, call block) (any, []any, error) {
@@ -611,7 +715,7 @@ func (t *translator) toolOutput(b, call block) (any, []any, error) {
 				return nil, nil, err
 			}
 			media = append(media, attached...)
-			parts = append(parts, textPart{"input_text", text})
+			parts = appendText(parts, text)
 		case "image":
 			part := imageInput(item)
 			if _, ok := part.(imagePart); ok {
@@ -621,7 +725,7 @@ func (t *translator) toolOutput(b, call block) (any, []any, error) {
 		case "tool_reference":
 			parts = append(parts, textPart{"input_text", "Tool loaded: " + item.ToolName})
 		case "document":
-			parts = append(parts, textPart{"input_text", documentText(item)})
+			parts = appendText(parts, documentText(item))
 		default:
 			parts = append(parts, textPart{"input_text", "[" + item.Type + " omitted]"})
 		}
@@ -630,7 +734,7 @@ func (t *translator) toolOutput(b, call block) (any, []any, error) {
 	if b.IsError {
 		prefix = "ERROR: "
 	}
-	if len(parts) == 0 || len(parts) == 1 && parts[0] == (textPart{"input_text", ""}) {
+	if len(parts) == 0 {
 		return prefix + "(no output)", media, nil
 	}
 	if textOnly {

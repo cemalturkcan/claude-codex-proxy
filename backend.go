@@ -625,7 +625,7 @@ func (s *responseStream) closeBlock() error {
 	if !it.done {
 		it.done = true
 		if it.kind == "message" && it.streamed.Len() > 0 {
-			s.appended = append(s.appended, assistantTextItem(it.streamed.String(), phaseCommentary))
+			s.appended = append(s.appended, inputItem(assistantTextItem(it.streamed.String(), phaseCommentary)))
 		}
 	}
 	return s.sink.close()
@@ -784,7 +784,7 @@ func (s *responseStream) itemDone(ev backendEvent, data string) error {
 			return err
 		}
 		it.done = true
-		s.appended = append(s.appended, ev.Item)
+		s.appended = append(s.appended, inputItem(ev.Item))
 		return s.finishBlock()
 	case "message":
 		var final strings.Builder
@@ -813,7 +813,7 @@ func (s *responseStream) itemDone(ev backendEvent, data string) error {
 		}
 		it.done = true
 		if final.Len() > 0 {
-			s.appended = append(s.appended, assistantTextItem(final.String(), phaseCommentary))
+			s.appended = append(s.appended, inputItem(assistantTextItem(final.String(), phaseCommentary)))
 		}
 		return s.finishBlock()
 	case "function_call":
