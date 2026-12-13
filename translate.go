@@ -863,6 +863,7 @@ func (t *translator) attachMedia(text string, result, call block) (string, []any
 		return text, nil, nil
 	}
 	var media []any
+	replacements := map[string]string{}
 	for _, marker := range mediaAttachments(call, text) {
 		inputs, err := t.expand(t.ctx, marker)
 		if t.ctx.Err() != nil {
@@ -874,9 +875,12 @@ func (t *translator) attachMedia(text string, result, call block) (string, []any
 			media = append(media, mediaParts(sent)...)
 			replacement = strings.TrimSpace(strings.Join(append(mediaNotes(sent), coverage), " "))
 		}
-		text = strings.ReplaceAll(text, marker, replacement)
+		replacements[marker] = replacement
 	}
-	return text, media, nil
+	if len(replacements) == 0 {
+		return text, nil, nil
+	}
+	return string(replaceMarkers([]byte(text), func(marker string) string { return replacements[marker] })), media, nil
 }
 
 func mediaNotes(inputs []Object) []string {

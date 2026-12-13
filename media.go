@@ -63,8 +63,7 @@ func (r *mediaRecord) key() string {
 var (
 	errMediaUnavailable = errors.New("media no longer available")
 	mediaExec           = exec.CommandContext
-	mediaMarkerPattern  = regexp.MustCompile(`astra-media:[0-9a-f]{32}\b`)
-	mediaMarkerText     = regexp.MustCompile(mediaPrefix + `[[:alnum:]_-]+`)
+	mediaMarkerPattern  = regexp.MustCompile(`astra-media:[0-9a-f]{32}`)
 	privateFiles        = sync.OnceFunc(func() { syscall.Umask(0o077) })
 )
 
@@ -586,22 +585,47 @@ func videoFrames(ctx context.Context, f *os.File, duration float64) ([]Object, e
 	return items, nil
 }
 
-func redactMedia(item json.RawMessage) json.RawMessage {
-	if !bytes.Contains(item, []byte(mediaPrefix)) {
-		return item
+func mediaMarkers(text []byte) [][]int {
+	var spans [][]int
+	for _, span := range mediaMarkerPattern.FindAllIndex(text, -1) {
+		if end := span[1]; end == len(text) || !isAlnum(text[end]) {
+			spans = append(spans, span)
+		}
 	}
-	return mediaMarkerText.ReplaceAll(item, []byte("[media reference omitted]"))
+	return spans
+}
+
+func isAlnum(c byte) bool {
+	return '0' <= c && c <= '9' || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z'
+}
+
+func replaceMarkers(text []byte, replace func(marker string) string) []byte {
+	spans := mediaMarkers(text)
+	if len(spans) == 0 {
+		return text
+	}
+	var out []byte
+	last := 0
+	for _, span := range spans {
+		out = append(append(out, text[last:span[0]]...), replace(string(text[span[0]:span[1]]))...)
+		last = span[1]
+	}
+	return append(out, text[last:]...)
+}
+
+func redactMedia(item json.RawMessage) json.RawMessage {
+	return replaceMarkers(item, func(string) string { return "[media reference omitted]" })
 }
 
 func mediaAttachments(call block, text string) []string {
 	switch call.Name {
-	case "mcp__astra-media__listen", "mcp__astra-media__watch", "REPL":
+	case "mcp__astra-media__listen", "mcp__astra-media__watch", "REPL", "Poll":
 	default:
 		return nil
 	}
 	var markers []string
-	for _, marker := range mediaMarkerPattern.FindAllString(text, -1) {
-		if !slices.Contains(markers, marker) {
+	for _, span := range mediaMarkers([]byte(text)) {
+		if marker := text[span[0]:span[1]]; !slices.Contains(markers, marker) {
 			markers = append(markers, marker)
 		}
 	}

@@ -229,3 +229,41 @@ func TestMediaFollowsToolAnnouncements(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestTextNamingAMediaToolIsNotRedacted(t *testing.T) {
+	if got := inputOf(t, `[{"role":"user","content":"call astra-media:listen on it"}]`); !strings.Contains(got, "astra-media:listen") {
+		t.Fatal(got)
+	}
+}
+
+func TestMarkerFollowedByMoreHexIsNotRedacted(t *testing.T) {
+	text := mediaPrefix + strings.Repeat("a", 33)
+	if got := inputOf(t, `[{"role":"user","content":"id `+text+`"}]`); !strings.Contains(got, text) {
+		t.Fatal(got)
+	}
+}
+
+func TestUppercaseHexAfterThePrefixIsNotRedacted(t *testing.T) {
+	text := mediaPrefix + strings.Repeat("A", 32)
+	if got := inputOf(t, `[{"role":"user","content":"id `+text+`"}]`); !strings.Contains(got, text) {
+		t.Fatal(got)
+	}
+}
+
+func TestMarkerInPollResultExpands(t *testing.T) {
+	mediaEnv(t)
+	marker := mark(t, "listen", toneFixture(t, 1))
+	req := toolRequest(t, "Poll", "", "<event>script finished: "+marker+"</event>")
+	if media := mediaMessage(t, mediaInput(t, req)); len(media) != 1 || media[0].Type != "input_audio" {
+		t.Fatal(media)
+	}
+}
+
+func TestLongerTextStartingWithAnExpandedMarkerIsKept(t *testing.T) {
+	mediaEnv(t)
+	marker := mark(t, "listen", toneFixture(t, 1))
+	output := toolOutputText(t, mediaInput(t, toolRequest(t, "Poll", "", marker+" "+marker+"b")))
+	if !strings.HasSuffix(output, " "+marker+"b") {
+		t.Fatal(output)
+	}
+}
