@@ -223,12 +223,45 @@ func mediaCall(t *testing.T, name string, arguments Object) (string, bool) {
 	return call.Result.Content[0].Text, call.Result.IsError
 }
 
-func TestMCPListenReturnsMarker(t *testing.T) {
+func TestMCPListenResultStartsWithMarkerLine(t *testing.T) {
 	mediaEnv(t)
 	path := mediaFixture(t, "tone.mp3", "-f", "lavfi", "-i", "sine=duration=0.5")
-	marker, failed := mediaRequest(t, "listen", path)
-	if failed || !mediaMarkerPattern.MatchString(marker) || len(marker) != len(mediaPrefix)+32 {
-		t.Fatalf("marker %q", marker)
+	text, failed := mediaRequest(t, "listen", path)
+	marker, _, found := strings.Cut(text, "\n")
+	if failed || !found || !mediaMarkerPattern.MatchString(marker) || len(marker) != len(mediaPrefix)+32 {
+		t.Fatalf("result %q", text)
+	}
+}
+
+func TestMCPListenResultSaysOnlyAstraCanUseTheReference(t *testing.T) {
+	mediaEnv(t)
+	text, _ := mediaRequest(t, "listen", toneFixture(t, 1))
+	if !strings.HasSuffix(text, "\nOnly GPT-6.3 Astra can hear or see this reference; other models receive only this text.") {
+		t.Fatalf("result %q", text)
+	}
+}
+
+func toolDescription(t *testing.T, name string) string {
+	t.Helper()
+	result, _ := mediaRPC("tools/list", mediaRequestParams{})
+	for _, tool := range result["tools"].([]Object) {
+		if tool["name"] == name {
+			return tool["description"].(string)
+		}
+	}
+	t.Fatalf("no %s tool", name)
+	return ""
+}
+
+func TestListenDescriptionSaysOnlyAstraCanHear(t *testing.T) {
+	if got := toolDescription(t, "listen"); !strings.Contains(got, "Only Astra can hear it") {
+		t.Fatal(got)
+	}
+}
+
+func TestWatchDescriptionSaysOnlyAstraCanSeeAndHear(t *testing.T) {
+	if got := toolDescription(t, "watch"); !strings.Contains(got, "Only Astra can see and hear it") {
+		t.Fatal(got)
 	}
 }
 

@@ -267,3 +267,29 @@ func TestLongerTextStartingWithAnExpandedMarkerIsKept(t *testing.T) {
 		t.Fatal(output)
 	}
 }
+
+func TestMCPResultWithAstraOnlyNoteExpands(t *testing.T) {
+	mediaEnv(t)
+	text, _ := mediaRequest(t, "listen", toneFixture(t, 1))
+	req := toolRequest(t, "mcp__astra-media__listen", "", text)
+	if media := mediaMessage(t, mediaInput(t, req)); len(media) != 1 || media[0].Type != "input_audio" {
+		t.Fatal(media)
+	}
+}
+
+func TestMCPResultWithAstraOnlyNoteReadsAsAttachedMedia(t *testing.T) {
+	mediaEnv(t)
+	text, _ := mediaRequest(t, "listen", toneFixture(t, 1))
+	output := toolOutputText(t, mediaInput(t, toolRequest(t, "mcp__astra-media__listen", "", text)))
+	if !strings.HasPrefix(output, "Media attached below.") || !strings.HasSuffix(output, "\nOnly GPT-6.3 Astra can hear or see this reference; other models receive only this text.") || strings.Contains(output, mediaPrefix) {
+		t.Fatal(output)
+	}
+}
+
+func TestMCPResultWithAstraOnlyNoteInOtherToolIsRedacted(t *testing.T) {
+	mediaEnv(t)
+	text, _ := mediaRequest(t, "listen", toneFixture(t, 1))
+	if input := mediaInput(t, toolRequest(t, "Read", "", text)); strings.Contains(input, mediaPrefix) {
+		t.Fatal(input)
+	}
+}

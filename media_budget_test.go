@@ -226,7 +226,8 @@ func TestNegativeStartIsAToolError(t *testing.T) {
 
 func TestStartFromTheToolCallIsStored(t *testing.T) {
 	mediaEnv(t)
-	marker, failed := mediaCall(t, "listen", Object{"path": toneFixture(t, 3), "start": 2})
+	text, failed := mediaCall(t, "listen", Object{"path": toneFixture(t, 3), "start": 2})
+	marker, _, _ := strings.Cut(text, "\n")
 	record, err := loadMediaRecord(marker)
 	if failed || err != nil || record.Start != 2 {
 		t.Fatal(marker, err)

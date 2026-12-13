@@ -80,6 +80,8 @@ func handleMediaRPC(line []byte) Object {
 	return Object{"jsonrpc": "2.0", "id": request.ID, "result": result}
 }
 
+const astraOnlyNote = "Only GPT-6.3 Astra can hear or see this reference; other models receive only this text."
+
 func mediaRPC(method string, params mediaRequestParams) (Object, bool) {
 	switch method {
 	case "initialize":
@@ -98,12 +100,13 @@ func mediaRPC(method string, params mediaRequestParams) (Object, bool) {
 			"start": Object{"type": "integer", "minimum": 0, "description": "Second to take the audio from (default 0)"},
 		}, "required": []string{"path"}, "additionalProperties": false}
 		return Object{"tools": []Object{
-			{"name": "listen", "description": "Give Astra a local audio recording to analyze.", "inputSchema": schema},
-			{"name": "watch", "description": "Give Astra timestamped frames and sound from a local video.", "inputSchema": schema},
+			{"name": "listen", "description": "Give GPT-6.3 Astra a local audio recording. Only Astra can hear it; any other model gets an opaque reference, so hand the file to an Astra agent instead.", "inputSchema": schema},
+			{"name": "watch", "description": "Give GPT-6.3 Astra timestamped frames and sound from a local video. Only Astra can see and hear it; any other model gets an opaque reference, so hand the file to an Astra agent instead.", "inputSchema": schema},
 		}}, true
 	case "tools/call":
 		start, _ := params.start()
-		text, err := markMedia(context.Background(), params.Name, params.Arguments.Path, start)
+		marker, err := markMedia(context.Background(), params.Name, params.Arguments.Path, start)
+		text := marker + "\n" + astraOnlyNote
 		if err != nil {
 			text = err.Error()
 		}
