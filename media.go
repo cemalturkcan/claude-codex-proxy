@@ -45,7 +45,15 @@ type mediaRecord struct {
 	SHA256   string    `json:"sha256"`
 	Duration float64   `json:"duration"`
 	Sound    bool      `json:"sound"`
+	SoundEnd float64   `json:"sound_end"`
 	Start    int       `json:"start"`
+}
+
+func (r *mediaRecord) soundEnd() float64 {
+	if r.SoundEnd > 0 {
+		return r.SoundEnd
+	}
+	return r.Duration
 }
 
 func (r *mediaRecord) key() string {
@@ -57,6 +65,7 @@ var (
 	mediaExec           = exec.CommandContext
 	mediaMarkerPattern  = regexp.MustCompile(`astra-media:[0-9a-f]{32}\b`)
 	mediaMarkerText     = regexp.MustCompile(mediaPrefix + `[[:alnum:]_-]+`)
+	privateFiles        = sync.OnceFunc(func() { syscall.Umask(0o077) })
 )
 
 func privateDir(env, fallback, name string) (string, error) {
@@ -126,12 +135,20 @@ func runMedia(ctx context.Context, f *os.File, program string, args ...string) (
 }
 
 type mediaProbe struct {
-	duration     float64
-	sound, video bool
+	duration, soundEnd float64
+	sound, video       bool
+}
+
+func seconds64(text string) float64 {
+	value, _ := strconv.ParseFloat(text, 64)
+	if value <= 0 || math.IsNaN(value) || math.IsInf(value, 0) {
+		return 0
+	}
+	return value
 }
 
 func probeMedia(ctx context.Context, f *os.File) (mediaProbe, error) {
-	data, err := runMedia(ctx, f, "ffprobe", "-show_entries", "stream=index,codec_type:stream_disposition=attached_pic:format=duration", "-of", "json")
+	data, err := runMedia(ctx, f, "ffprobe", "-show_entries", "stream=index,codec_type,duration:stream_disposition=attached_pic:format=duration", "-of", "json")
 	if err != nil {
 		return mediaProbe{}, err
 	}
@@ -142,6 +159,7 @@ func probeMedia(ctx context.Context, f *os.File) (mediaProbe, error) {
 		Streams []struct {
 			Index       int
 			Type        string `json:"codec_type"`
+			Duration    string `json:"duration"`
 			Disposition struct {
 				Attached int `json:"attached_pic"`
 			}
@@ -155,6 +173,9 @@ func probeMedia(ctx context.Context, f *os.File) (mediaProbe, error) {
 	for _, s := range out.Streams {
 		switch {
 		case s.Type == "audio":
+			if !probe.sound {
+				probe.soundEnd = seconds64(s.Duration)
+			}
 			probe.sound = true
 		case s.Type == "video" && s.Disposition.Attached == 0:
 			probe.video = true
@@ -163,8 +184,8 @@ func probeMedia(ctx context.Context, f *os.File) (mediaProbe, error) {
 		}
 		streams[s.Index] = true
 	}
-	probe.duration, _ = strconv.ParseFloat(out.Format.Duration, 64)
-	if probe.duration <= 0 || math.IsNaN(probe.duration) || math.IsInf(probe.duration, 0) {
+	probe.duration = seconds64(out.Format.Duration)
+	if probe.duration == 0 {
 		probe.duration, err = packetDuration(ctx, f, streams)
 	}
 	return probe, err
@@ -233,7 +254,10 @@ func markMedia(ctx context.Context, tool, path string, start int) (string, error
 	if err != nil {
 		return "", err
 	}
-	record := mediaRecord{Tool: tool, Path: path, Size: info.Size(), MTime: info.ModTime(), Duration: probe.duration, Sound: probe.sound, Start: start}
+	record := mediaRecord{Tool: tool, Path: path, Size: info.Size(), MTime: info.ModTime(), Duration: probe.duration, Sound: probe.sound, SoundEnd: probe.soundEnd, Start: start}
+	if tool == "listen" && float64(start) >= record.soundEnd() {
+		return "", fmt.Errorf("start must be before the end of the sound at %s", mediaClock(record.soundEnd()))
+	}
 	if record.SHA256, err = mediaHash(f); err != nil {
 		return "", err
 	}
@@ -436,7 +460,9 @@ func writeExpansion(ctx context.Context, f *os.File, record *mediaRecord, dir st
 		}
 		items = frames
 	}
-	if record.Sound {
+	if end := record.soundEnd(); record.Sound && float64(record.Start) >= end {
+		items = append(items, Object{"type": "note", "text": "No sound after " + mediaClock(end) + "."})
+	} else if record.Sound {
 		work := filepath.Join(dir, "audio")
 		if err := os.Mkdir(work, 0700); err != nil {
 			return nil, err
@@ -474,6 +500,7 @@ func mediaClock(seconds float64) string {
 }
 
 func audioParts(ctx context.Context, f *os.File, record *mediaRecord, dir string) ([]Object, error) {
+	privateFiles()
 	list := filepath.Join(dir, "parts.csv")
 	_, err := runMedia(ctx, f, "ffmpeg", "-nostdin", "-ss", strconv.Itoa(record.Start), "-map", "0:a:0", "-map_metadata", "-1", "-ac", "1", "-c:a", "libmp3lame", "-b:a", "64k",
 		"-f", "segment", "-segment_time", strconv.Itoa(mediaSegment), "-segment_format", "mp3", "-reset_timestamps", "1",

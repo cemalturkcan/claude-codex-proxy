@@ -872,11 +872,21 @@ func (t *translator) attachMedia(text string, result, call block) (string, []any
 		if err == nil && len(inputs) > 0 {
 			sent, coverage := t.budget.fit(inputs)
 			media = append(media, mediaParts(sent)...)
-			replacement = strings.TrimSpace("Media attached below. " + coverage)
+			replacement = strings.TrimSpace(strings.Join(append(mediaNotes(sent), coverage), " "))
 		}
 		text = strings.ReplaceAll(text, marker, replacement)
 	}
 	return text, media, nil
+}
+
+func mediaNotes(inputs []Object) []string {
+	notes := []string{"Media attached below."}
+	for _, input := range inputs {
+		if text, ok := input["text"].(string); ok && input["type"] == "note" {
+			notes = append(notes, text)
+		}
+	}
+	return notes
 }
 
 func mediaParts(inputs []Object) []any {

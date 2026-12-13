@@ -2,10 +2,12 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"image/jpeg"
 	"io"
 	"math"
@@ -397,7 +399,7 @@ func TestMediaRecordFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	record, err := loadMediaRecord(mark(t, "listen", path))
-	want := mediaRecord{Tool: "listen", Path: path, Size: info.Size(), MTime: info.ModTime(), SHA256: fileHash(data), Duration: record.Duration, Sound: true}
+	want := mediaRecord{Tool: "listen", Path: path, Size: info.Size(), MTime: info.ModTime(), SHA256: fileHash(data), Duration: record.Duration, Sound: true, SoundEnd: 1}
 	if err != nil || !record.MTime.Equal(want.MTime) || record.Duration != 1 {
 		t.Fatalf("%v %+v", err, record)
 	}
@@ -490,5 +492,32 @@ func TestMediaRejectsMalformedArguments(t *testing.T) {
 	}
 	if err := json.NewDecoder(&out).Decode(&reply); err != nil || reply.ID != 17 || reply.Error.Code != -32602 {
 		t.Fatalf("invalid params: %+v %v", reply, err)
+	}
+}
+
+func TestIntermediateAudioFilesArePrivate(t *testing.T) {
+	mediaEnv(t)
+	marker := mark(t, "listen", toneFixture(t, 1))
+	base, err := mediaCacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig := mediaExec
+	t.Cleanup(func() { mediaExec = orig })
+	var modes []string
+	mediaExec = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		if name == "ffprobe" {
+			filepath.WalkDir(base, func(path string, d os.DirEntry, err error) error {
+				if info, statErr := d.Info(); err == nil && statErr == nil && !d.IsDir() && info.Mode().Perm() != 0600 {
+					modes = append(modes, fmt.Sprintf("%s %o", d.Name(), info.Mode().Perm()))
+				}
+				return nil
+			})
+		}
+		return orig(ctx, name, args...)
+	}
+	expanded(t, marker)
+	if len(modes) > 0 {
+		t.Fatal(modes)
 	}
 }

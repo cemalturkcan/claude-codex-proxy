@@ -13,8 +13,17 @@ type mediaRequestParams struct {
 	Name            string
 	Arguments       struct {
 		Path  string
-		Start int
+		Start json.RawMessage
 	}
+}
+
+func (p mediaRequestParams) start() (int, bool) {
+	start := 0
+	raw := p.Arguments.Start
+	if raw == nil {
+		return start, true
+	}
+	return start, string(raw) != "null" && json.Unmarshal(raw, &start) == nil
 }
 
 func serveMCP(in io.Reader, out io.Writer) error {
@@ -61,6 +70,9 @@ func handleMediaRPC(line []byte) Object {
 	if request.Params != nil && json.Unmarshal(request.Params, &params) != nil {
 		return failure(request.ID, -32602, "Invalid params")
 	}
+	if _, ok := params.start(); !ok {
+		return failure(request.ID, -32602, "Invalid params")
+	}
 	result, known := mediaRPC(request.Method, params)
 	if !known {
 		return failure(request.ID, -32601, "Method not found")
@@ -90,7 +102,8 @@ func mediaRPC(method string, params mediaRequestParams) (Object, bool) {
 			{"name": "watch", "description": "Give Astra timestamped frames and sound from a local video.", "inputSchema": schema},
 		}}, true
 	case "tools/call":
-		text, err := markMedia(context.Background(), params.Name, params.Arguments.Path, params.Arguments.Start)
+		start, _ := params.start()
+		text, err := markMedia(context.Background(), params.Name, params.Arguments.Path, start)
 		if err != nil {
 			text = err.Error()
 		}

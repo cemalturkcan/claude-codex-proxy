@@ -276,3 +276,75 @@ func TestEstimateCountsTheRecordingTheTranslatorSends(t *testing.T) {
 		t.Fatalf("sent %.1f s, estimated %d audio tokens", sent, got)
 	}
 }
+
+func rpcErrorCode(t *testing.T, arguments string) float64 {
+	t.Helper()
+	res := handleMediaRPC([]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"listen","arguments":` + arguments + `}}`))
+	failure, ok := res["error"].(Object)
+	if !ok {
+		t.Fatalf("no JSON-RPC error: %v", res)
+	}
+	return float64(failure["code"].(int))
+}
+
+func TestNullStartIsInvalidParams(t *testing.T) {
+	mediaEnv(t)
+	if code := rpcErrorCode(t, `{"path":"`+toneFixture(t, 1)+`","start":null}`); code != -32602 {
+		t.Fatal(code)
+	}
+}
+
+func TestFractionalStartIsInvalidParams(t *testing.T) {
+	mediaEnv(t)
+	if code := rpcErrorCode(t, `{"path":"`+toneFixture(t, 3)+`","start":1.5}`); code != -32602 {
+		t.Fatal(code)
+	}
+}
+
+func shortSoundVideo(t *testing.T) string {
+	t.Helper()
+	return mediaFixture(t, "short.mp4", "-f", "lavfi", "-i", "testsrc2=size=32x24:rate=10:duration=4", "-f", "lavfi", "-i", "sine=sample_rate=8000:duration=1", "-c:v", "mpeg4")
+}
+
+func TestWatchFromPastTheSoundKeepsTheFrames(t *testing.T) {
+	mediaEnv(t)
+	items := expanded(t, markFrom(t, "watch", shortSoundVideo(t), 2))
+	if len(itemsOf(items, "image")) == 0 {
+		t.Fatal("no frames")
+	}
+}
+
+func TestWatchFromPastTheSoundSendsNoAudio(t *testing.T) {
+	mediaEnv(t)
+	input := mediaInput(t, toolRequest(t, "mcp__astra-media__watch", "", markFrom(t, "watch", shortSoundVideo(t), 2)))
+	if n := len(sentAudio(t, input)); n != 0 {
+		t.Fatalf("%d audio parts", n)
+	}
+}
+
+func TestWatchFromPastTheSoundSaysThereIsNoSound(t *testing.T) {
+	mediaEnv(t)
+	input := mediaInput(t, toolRequest(t, "mcp__astra-media__watch", "", markFrom(t, "watch", shortSoundVideo(t), 2)))
+	if output := toolOutputText(t, input); output != "Media attached below. No sound after 00:01." {
+		t.Fatal(output)
+	}
+}
+
+func TestListenFromPastTheSoundIsAToolError(t *testing.T) {
+	mediaEnv(t)
+	if text, failed := mediaCall(t, "listen", Object{"path": shortSoundVideo(t), "start": 2}); !failed {
+		t.Fatal(text)
+	}
+}
+
+func TestEstimateCountsNoAudioPastTheSound(t *testing.T) {
+	mediaEnv(t)
+	marker := markFrom(t, "watch", shortSoundVideo(t), 2)
+	record, err := loadMediaRecord(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := estimateTokens(toolRequest(t, "mcp__astra-media__watch", "", marker), 0); got != mediaTokens(record, nil) {
+		t.Fatalf("estimated %d, frames alone %d", got, mediaTokens(record, nil))
+	}
+}

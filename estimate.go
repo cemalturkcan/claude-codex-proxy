@@ -118,7 +118,7 @@ func plannedSegments(record *mediaRecord) []float64 {
 		return nil
 	}
 	var segments []float64
-	for left := record.Duration - float64(record.Start); left > 0; left -= mediaSegment {
+	for left := record.soundEnd() - float64(record.Start); left > 0; left -= mediaSegment {
 		segments = append(segments, math.Min(left, mediaSegment))
 	}
 	return segments
