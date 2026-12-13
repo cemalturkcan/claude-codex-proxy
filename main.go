@@ -86,11 +86,15 @@ func listenSocket(path string, own bool) (net.Listener, error) {
 		if stat, ok := info.Sys().(*syscall.Stat_t); !ok || stat.Uid != uint32(os.Getuid()) {
 			return nil, fmt.Errorf("%s belongs to another user", path)
 		}
-		if conn, err := net.DialTimeout("unix", path, time.Second); err == nil {
+		conn, err := net.DialTimeout("unix", path, time.Second)
+		if err == nil {
 			conn.Close()
 			return nil, fmt.Errorf("another gateway is listening on %s", path)
 		}
-		if err := os.Remove(path); err != nil {
+		if !errors.Is(err, syscall.ECONNREFUSED) && !errors.Is(err, syscall.ENOENT) {
+			return nil, fmt.Errorf("%s cannot be checked: %w", path, err)
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {

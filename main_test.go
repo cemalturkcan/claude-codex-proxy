@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -128,5 +129,39 @@ func TestBackendURLSeamNeedsLivecheck(t *testing.T) {
 	t.Setenv("ASTRA_LIVECHECK", "1")
 	if backendBaseURL() != "http://127.0.0.1:9/codex" {
 		t.Fatal(backendBaseURL())
+	}
+}
+
+func TestListenRefusesASocketItCannotDial(t *testing.T) {
+	path := filepath.Join(socketTestDir(t), "g.sock")
+	stale, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale.(*net.UnixListener).SetUnlinkOnClose(false)
+	stale.Close()
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	if ln, err := listenSocket(path, false); err == nil {
+		ln.Close()
+		t.Fatal("socket replaced although the dial failed for another reason than a refused connection")
+	}
+}
+
+func TestListenRefusesASocketOfAnotherUser(t *testing.T) {
+	var path string
+	for _, candidate := range []string{"/run/dbus/system_bus_socket", "/run/systemd/journal/stdout", "/run/systemd/private"} {
+		if info, err := os.Lstat(candidate); err == nil && info.Mode()&os.ModeSocket != 0 && info.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) {
+			path = candidate
+			break
+		}
+	}
+	if path == "" {
+		t.Skip("no socket of another user on this machine")
+	}
+	_, err := listenSocket(path, false)
+	if err == nil || !strings.Contains(err.Error(), "belongs to another user") {
+		t.Fatalf("error = %v", err)
 	}
 }
