@@ -513,3 +513,47 @@ func TestCommitIsDueAtOnceWhenTheUploadTookLongerThanTheDeadline(t *testing.T) {
 	go env.postWhileReading(t, plainRequest, func() { env.clock.advance(commitAfter + 10*time.Second) })
 	env.clock.armed(t, 0)
 }
+
+type closeRecorder struct {
+	io.Reader
+	closed chan struct{}
+}
+
+func (b *closeRecorder) Close() error {
+	close(b.closed)
+	return nil
+}
+
+type openAfterCancel struct {
+	opened chan struct{}
+	body   *closeRecorder
+}
+
+func (o *openAfterCancel) RoundTrip(r *http.Request) (*http.Response, error) {
+	if !strings.HasSuffix(r.URL.Path, "/responses") {
+		return http.DefaultTransport.RoundTrip(r)
+	}
+	close(o.opened)
+	<-r.Context().Done()
+	return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: o.body, Request: r}, nil
+}
+
+func TestStreamOpenedWhileATimerWriteFailedIsClosed(t *testing.T) {
+	env := newTestEnv(t)
+	transport := &openAfterCancel{opened: make(chan struct{}), body: &closeRecorder{Reader: strings.NewReader(""), closed: make(chan struct{})}}
+	env.gateway.backend = NewBackend(context.Background(), env.auth.store, &http.Client{Transport: transport}, env.codex.URL)
+	r := httptest.NewRequest(http.MethodPost, "http://astra.local/v1/messages", strings.NewReader(plainRequest))
+	done := make(chan struct{})
+	go func() {
+		env.gateway.ServeHTTP(&failingWriter{header: http.Header{}}, r)
+		close(done)
+	}()
+	<-transport.opened
+	env.clock.fire(t, commitAfter)
+	<-done
+	select {
+	case <-transport.body.closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the opened stream was left open")
+	}
+}
