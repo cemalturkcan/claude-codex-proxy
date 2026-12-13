@@ -33,6 +33,8 @@ var (
 	errCutStream        = &APIError{500, "api_error", "Astra stream was cut."}
 	errInterrupted      = &APIError{500, "api_error", "Astra stopped before finishing the response (interrupted)."}
 	errToolArguments    = &APIError{500, "api_error", "Astra returned invalid tool arguments."}
+	errBadCompletion    = &APIError{500, "api_error", "Astra returned a malformed response.completed event."}
+	errUnreadableItem   = &APIError{500, "api_error", "Astra returned an unreadable output item."}
 	errContradiction    = unusable("final text contradicts streamed text")
 	errContinuations    = unusable(fmt.Sprintf("more than %d continuations", maxContinuations))
 	errNoCodexAccess    = &APIError{400, "invalid_request_error", "This ChatGPT plan has no Codex access."}
@@ -132,31 +134,25 @@ func (f *backendFailure) at(statuses ...int) bool {
 	return slices.Contains(statuses, f.status)
 }
 
-type wireError struct {
-	Code     json.RawMessage            `json:"code"`
-	Type     json.RawMessage            `json:"type"`
-	Message  json.RawMessage            `json:"message"`
-	Param    json.RawMessage            `json:"param"`
-	ResetsAt *int64                     `json:"resets_at"`
-	Headers  map[string]json.RawMessage `json:"headers"`
-}
-
 func readWireError(source failureSource, raw json.RawMessage) *backendFailure {
 	f := &backendFailure{source: source}
-	var body wireError
-	if json.Unmarshal(raw, &body) != nil {
+	body, ok := exactObject(raw)
+	if !ok {
 		return f
 	}
-	f.addCode(body.Code)
-	f.addCode(body.Type)
-	f.resetsAt = body.ResetsAt
-	f.param, _ = textOf(body.Param)
-	for name, value := range body.Headers {
-		if strings.EqualFold(name, "retry-after") {
-			f.errorRetry = headerText(value)
+	f.addCode(body["code"])
+	f.addCode(body["type"])
+	body.decode("resets_at", &f.resetsAt)
+	f.param, _ = textOf(body["param"])
+	var headers map[string]json.RawMessage
+	if body.decode("headers", &headers) {
+		for name, value := range headers {
+			if strings.EqualFold(name, "retry-after") {
+				f.errorRetry = headerText(value)
+			}
 		}
 	}
-	if message, ok := textOf(body.Message); ok {
+	if message, ok := textOf(body["message"]); ok {
 		f.hint = hintDelay(message)
 	}
 	return f

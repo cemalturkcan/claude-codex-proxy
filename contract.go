@@ -72,3 +72,22 @@ func compactJSON(raw json.RawMessage) (json.RawMessage, bool) {
 	}
 	return buf.Bytes(), true
 }
+
+type exactFields map[string]json.RawMessage
+
+func exactObject(raw []byte) (exactFields, bool) {
+	members, err := parseJSONObject(raw)
+	if err != nil {
+		return nil, false
+	}
+	fields := exactFields{}
+	for _, m := range members {
+		fields[m.Key] = m.Value
+	}
+	return fields, true
+}
+
+func (f exactFields) decode(key string, target any) bool {
+	raw, ok := f[key]
+	return !ok || json.Unmarshal(raw, target) == nil
+}

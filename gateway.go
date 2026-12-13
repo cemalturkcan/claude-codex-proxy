@@ -568,11 +568,11 @@ func (x *exchange) consume(stream *backendStream, rs *responseStream) (streamSta
 			case x.ctx.Err() != nil:
 				return streaming, x.ctx.Err()
 			case errors.Is(err, io.EOF):
-				return streaming, rs.eof()
+				return streaming, rs.ended(errEOF)
 			case errors.Is(context.Cause(stream.ctx), errIdle):
-				return streaming, errIdle
+				return streaming, rs.ended(errIdle)
 			}
-			return streaming, errStreamCut
+			return streaming, rs.ended(errStreamCut)
 		case <-x.commitC:
 			x.commitC = nil
 			if err := x.sink.commitIdle(); err != nil {

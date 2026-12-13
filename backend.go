@@ -467,30 +467,61 @@ const (
 )
 
 type backendEvent struct {
-	Type         string          `json:"type"`
-	OutputIndex  *int            `json:"output_index"`
-	ItemID       string          `json:"item_id"`
-	SummaryIndex int             `json:"summary_index"`
-	Text         string          `json:"text"`
-	Delta        string          `json:"delta"`
-	Item         json.RawMessage `json:"item"`
-	Response     json.RawMessage `json:"response"`
-	Error        json.RawMessage `json:"error"`
+	Type         string
+	OutputIndex  *int
+	ItemID       string
+	SummaryIndex int
+	Text         string
+	Delta        string
+	Item         json.RawMessage
+	Response     json.RawMessage
+	Error        json.RawMessage
+}
+
+func decodeEvent(data string) (backendEvent, bool) {
+	var ev backendEvent
+	fields, ok := exactObject([]byte(data))
+	if !ok || !fields.decode("type", &ev.Type) {
+		return ev, false
+	}
+	ok = fields.decode("output_index", &ev.OutputIndex) && fields.decode("item_id", &ev.ItemID) &&
+		fields.decode("summary_index", &ev.SummaryIndex) && fields.decode("text", &ev.Text) && fields.decode("delta", &ev.Delta)
+	ev.Item, ev.Response, ev.Error = fields["item"], fields["response"], fields["error"]
+	return ev, ok
 }
 
 type backendItem struct {
-	ID        string `json:"id"`
-	Type      string `json:"type"`
-	CallID    string `json:"call_id"`
-	Name      string `json:"name"`
-	Arguments string `json:"arguments"`
+	ID        string
+	Type      string
+	CallID    string
+	Name      string
+	Arguments string
 	Content   []struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
-	} `json:"content"`
+	}
 	Summary []struct {
 		Text string `json:"text"`
-	} `json:"summary"`
+	}
+}
+
+func decodeItem(raw json.RawMessage) (backendItem, bool) {
+	var item backendItem
+	fields, ok := exactObject(raw)
+	if !ok || !fields.decode("type", &item.Type) {
+		return item, false
+	}
+	switch item.Type {
+	case "function_call":
+		ok = fields.decode("call_id", &item.CallID) && fields.decode("name", &item.Name) && fields.decode("arguments", &item.Arguments)
+	case "message":
+		ok = fields.decode("content", &item.Content)
+	case "reasoning":
+		ok = fields.decode("summary", &item.Summary)
+	default:
+		return item, true
+	}
+	return item, ok && fields.decode("id", &item.ID)
 }
 
 type backendUsage struct {
@@ -505,6 +536,7 @@ type backendUsage struct {
 type outputItem struct {
 	kind     string
 	opened   bool
+	done     bool
 	streamed strings.Builder
 	sent     map[int]bool
 }
@@ -520,7 +552,9 @@ type responseStream struct {
 	model      string
 	items      map[int]*outputItem
 	byID       map[string]*outputItem
+	anonymous  *outputItem
 	open       *outputItem
+	held       []string
 	calls      []toolCall
 	appended   []json.RawMessage
 	remembered *backendFailure
@@ -535,25 +569,43 @@ func newResponseStream(sink streamSink, account, model string) *responseStream {
 
 func (s *responseStream) item(ev backendEvent, id, kind string) *outputItem {
 	var it *outputItem
+	if s.anonymous != nil && s.anonymous.done {
+		s.anonymous = nil
+	}
 	if ev.OutputIndex != nil {
 		it = s.items[*ev.OutputIndex]
 	}
 	if it == nil && id != "" {
 		it = s.byID[id]
 	}
+	identified := ev.OutputIndex != nil || id != ""
+	if it == nil && s.anonymous != nil && (!identified || s.anonymous.kind == kind) {
+		it = s.anonymous
+	}
 	if it == nil {
 		it = &outputItem{kind: kind, sent: map[int]bool{}}
-		if ev.OutputIndex != nil {
+	}
+	if identified {
+		if s.anonymous == it {
+			s.anonymous = nil
+		}
+		if ev.OutputIndex != nil && s.items[*ev.OutputIndex] == nil {
 			s.items[*ev.OutputIndex] = it
 		}
-	}
-	if id != "" {
-		s.byID[id] = it
+		if id != "" && s.byID[id] == nil {
+			s.byID[id] = it
+		}
+	} else if !it.done {
+		s.anonymous = it
 	}
 	if it.kind == "" {
 		it.kind = kind
 	}
 	return it
+}
+
+func (s *responseStream) waits(it *outputItem) bool {
+	return s.open != nil && it != s.open && !it.done && (it.kind == "reasoning" || it.kind == "message")
 }
 
 func (s *responseStream) openBlock(it *outputItem, kind string) error {
@@ -565,11 +617,32 @@ func (s *responseStream) openBlock(it *outputItem, kind string) error {
 }
 
 func (s *responseStream) closeBlock() error {
-	if s.open == nil {
+	it := s.open
+	if it == nil {
 		return nil
 	}
-	s.open.opened, s.open = false, nil
+	it.opened, s.open = false, nil
+	if !it.done {
+		it.done = true
+		if it.kind == "message" && it.streamed.Len() > 0 {
+			s.appended = append(s.appended, assistantTextItem(it.streamed.String(), phaseCommentary))
+		}
+	}
 	return s.sink.close()
+}
+
+func (s *responseStream) finishBlock() error {
+	if err := s.closeBlock(); err != nil {
+		return err
+	}
+	held := s.held
+	s.held = nil
+	for _, data := range held {
+		if _, err := s.handle(data); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *responseStream) delta(kind, text string) error {
@@ -584,32 +657,56 @@ func summaryText(index int, text string) string {
 	return text
 }
 
+func (s *responseStream) hold(data string, it *outputItem) bool {
+	if !s.waits(it) {
+		return false
+	}
+	s.held = append(s.held, data)
+	return true
+}
+
 func (s *responseStream) handle(data string) (streamState, error) {
-	var ev backendEvent
-	if json.Unmarshal([]byte(data), &ev) != nil {
+	ev, ok := decodeEvent(data)
+	if ev.Type == "response.completed" {
+		if !ok {
+			return streaming, errBadCompletion
+		}
+		return s.completed(ev.Response)
+	}
+	if !ok {
 		return streaming, nil
 	}
 	switch ev.Type {
 	case "response.output_item.added":
-		var item backendItem
-		json.Unmarshal(ev.Item, &item)
+		item, _ := decodeItem(ev.Item)
 		it := s.item(ev, item.ID, item.Type)
+		if s.hold(data, it) {
+			return streaming, nil
+		}
 		switch item.Type {
-		case "reasoning":
-			return streaming, s.openBlock(it, "thinking")
-		case "message":
-			return streaming, s.openBlock(it, "text")
+		case "reasoning", "message":
+			if it.opened || it.done {
+				return streaming, nil
+			}
+			kind := "thinking"
+			if item.Type == "message" {
+				kind = "text"
+			}
+			return streaming, s.openBlock(it, kind)
 		}
 	case "response.reasoning_summary_text.done":
 		it := s.byID[ev.ItemID]
-		if it == nil || it != s.open || it.kind != "reasoning" || it.sent[ev.SummaryIndex] {
+		if it == nil || it.kind != "reasoning" || it.sent[ev.SummaryIndex] {
+			return streaming, nil
+		}
+		if s.hold(data, it) || it != s.open {
 			return streaming, nil
 		}
 		it.sent[ev.SummaryIndex] = true
 		return streaming, s.delta("thinking", summaryText(ev.SummaryIndex, ev.Text))
 	case "response.output_text.delta":
 		it := s.item(ev, ev.ItemID, "message")
-		if it.kind != "message" {
+		if it.kind != "message" || it.done || s.hold(data, it) {
 			return streaming, nil
 		}
 		if !it.opened {
@@ -620,9 +717,7 @@ func (s *responseStream) handle(data string) (streamState, error) {
 		it.streamed.WriteString(ev.Delta)
 		return streaming, s.delta("text", ev.Delta)
 	case "response.output_item.done":
-		return streaming, s.itemDone(ev)
-	case "response.completed":
-		return s.completed(ev.Response)
+		return streaming, s.itemDone(ev, data)
 	case "response.incomplete":
 		var response struct {
 			Details struct {
@@ -661,12 +756,15 @@ func (s *responseStream) handle(data string) (streamState, error) {
 
 var knownIncomplete = []string{"max_output_tokens"}
 
-func (s *responseStream) itemDone(ev backendEvent) error {
-	var item backendItem
-	if json.Unmarshal(ev.Item, &item) != nil {
-		return nil
+func (s *responseStream) itemDone(ev backendEvent, data string) error {
+	item, ok := decodeItem(ev.Item)
+	if !ok {
+		return errUnreadableItem
 	}
 	it := s.item(ev, item.ID, item.Type)
+	if it.done || s.hold(data, it) {
+		return nil
+	}
 	switch item.Type {
 	case "reasoning":
 		if !it.opened {
@@ -685,8 +783,9 @@ func (s *responseStream) itemDone(ev backendEvent) error {
 		if err := s.sink.signature(carrierSignature(s.account, s.model, ev.Item)); err != nil {
 			return err
 		}
+		it.done = true
 		s.appended = append(s.appended, ev.Item)
-		return s.closeBlock()
+		return s.finishBlock()
 	case "message":
 		var final strings.Builder
 		for _, part := range item.Content {
@@ -712,9 +811,13 @@ func (s *responseStream) itemDone(ev backendEvent) error {
 				return err
 			}
 		}
-		s.appended = append(s.appended, assistantTextItem(final.String(), phaseCommentary))
-		return s.closeBlock()
+		it.done = true
+		if final.Len() > 0 {
+			s.appended = append(s.appended, assistantTextItem(final.String(), phaseCommentary))
+		}
+		return s.finishBlock()
 	case "function_call":
+		it.done = true
 		args := strings.TrimSpace(item.Arguments)
 		if args == "" {
 			args = "{}"
@@ -723,6 +826,9 @@ func (s *responseStream) itemDone(ev backendEvent) error {
 		if json.Unmarshal([]byte(args), &object) != nil || object == nil {
 			return errToolArguments
 		}
+		if slices.ContainsFunc(s.calls, func(c toolCall) bool { return c.id == item.CallID }) {
+			return nil
+		}
 		s.calls = append(s.calls, toolCall{id: item.CallID, name: item.Name, input: json.RawMessage(args)})
 	}
 	return nil
@@ -730,15 +836,23 @@ func (s *responseStream) itemDone(ev backendEvent) error {
 
 func (s *responseStream) completed(raw json.RawMessage) (streamState, error) {
 	var response struct {
-		Usage           *backendUsage `json:"usage"`
-		EndTurn         *bool         `json:"end_turn"`
+		Status          string
+		Usage           *backendUsage
+		EndTurn         *bool
 		Transformations []struct {
 			Type   string `json:"type"`
 			Action string `json:"action"`
 			Reason string `json:"reason"`
-		} `json:"input_transformations"`
+		}
 	}
-	json.Unmarshal(raw, &response)
+	fields, ok := exactObject(raw)
+	if !ok || !fields.decode("status", &response.Status) || !fields.decode("usage", &response.Usage) ||
+		!fields.decode("end_turn", &response.EndTurn) || !fields.decode("input_transformations", &response.Transformations) {
+		return streaming, errBadCompletion
+	}
+	if _, present := fields["status"]; present && response.Status != "completed" {
+		return streaming, errBadCompletion
+	}
 	s.usage = response.Usage
 	for _, t := range response.Transformations {
 		if t.Type == "reasoning" && t.Action == "removed" {
@@ -752,8 +866,10 @@ func (s *responseStream) completed(raw json.RawMessage) (streamState, error) {
 			s.removed[reason]++
 		}
 	}
-	if err := s.closeBlock(); err != nil {
-		return streaming, err
+	for s.open != nil || len(s.held) > 0 {
+		if err := s.finishBlock(); err != nil {
+			return streaming, err
+		}
 	}
 	if len(s.calls) == 0 && response.EndTurn != nil && !*response.EndTurn {
 		return continuing, nil
@@ -769,9 +885,9 @@ func (s *responseStream) completed(raw json.RawMessage) (streamState, error) {
 
 var removalReasons = []string{"organization_mismatch", "end_user_mismatch", "model_mismatch", "prefix_mismatch", "turn_boundary"}
 
-func (s *responseStream) eof() error {
+func (s *responseStream) ended(err error) error {
 	if s.remembered != nil {
 		return s.remembered
 	}
-	return errEOF
+	return err
 }
