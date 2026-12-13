@@ -224,10 +224,21 @@ func (f *fakeClock) armedAt(t *testing.T, d time.Duration) time.Time {
 
 func (f *fakeClock) fire(t *testing.T, d time.Duration) {
 	t.Helper()
+	f.fireGeneration(t, d, 1)
+}
+
+func (f *fakeClock) fireGeneration(t *testing.T, d time.Duration, generation int) {
+	t.Helper()
 	deadline := time.After(5 * time.Second)
 	for {
 		f.mu.Lock()
-		for i := len(f.timers) - 1; i >= 0; i-- {
+		armed := 0
+		for _, timer := range f.timers {
+			if timer.d == d {
+				armed++
+			}
+		}
+		for i := len(f.timers) - 1; i >= 0 && armed >= generation; i-- {
 			timer := f.timers[i]
 			if timer.d == d && !timer.stopped {
 				timer.stopped = true

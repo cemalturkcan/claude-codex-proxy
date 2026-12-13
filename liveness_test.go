@@ -132,8 +132,8 @@ func TestTimedCommitOpensKeepaliveThinkingBlock(t *testing.T) {
 func TestKeepaliveBlockGetsEmptyThinkingDeltaEverySixtySeconds(t *testing.T) {
 	live := openCommittedByTimer(t)
 	live.stream.events(t, 2)
-	live.env.clock.fire(t, 60*time.Second)
-	live.env.clock.fire(t, 60*time.Second)
+	live.env.clock.fireGeneration(t, deltaEvery, 2)
+	live.env.clock.fireGeneration(t, deltaEvery, 3)
 	wantSequence(t, live.stream.events(t, 2), emptyThinking, emptyThinking)
 }
 
@@ -167,21 +167,21 @@ func TestKeepaliveBlockClosesBeforeMessageDelta(t *testing.T) {
 func TestOpenTextBlockGetsEmptyTextDelta(t *testing.T) {
 	live := openLive(t, []string{messageAdded, textDelta(0, "msg_1", "partial")})
 	live.stream.events(t, 3)
-	live.env.clock.fire(t, 60*time.Second)
+	live.env.clock.fireGeneration(t, deltaEvery, 2)
 	wantSequence(t, live.stream.events(t, 1), textDeltaOut(0, ""))
 }
 
 func TestOpenThinkingBlockGetsEmptyThinkingDelta(t *testing.T) {
 	live := openLive(t, []string{reasoningAdded})
 	live.stream.events(t, 2)
-	live.env.clock.fire(t, 60*time.Second)
+	live.env.clock.fireGeneration(t, deltaEvery, 2)
 	wantSequence(t, live.stream.events(t, 1), emptyThinking)
 }
 
 func TestKeepaliveBlockOpensBetweenItems(t *testing.T) {
 	live := openLive(t, []string{itemDone(0, backendMessage("msg_1", "first"))})
 	live.stream.events(t, 4)
-	live.env.clock.fire(t, 60*time.Second)
+	live.env.clock.fireGeneration(t, deltaEvery, 2)
 	wantSequence(t, live.stream.events(t, 2), thinkingStart(1), thinkingDeltaOut(1, ""))
 }
 
@@ -225,7 +225,7 @@ func TestEmptyDeltaPostponesThePing(t *testing.T) {
 	live := openLive(t, []string{messageAdded})
 	live.stream.events(t, 2)
 	live.env.clock.advance(60 * time.Second)
-	live.env.clock.fire(t, 60*time.Second)
+	live.env.clock.fireGeneration(t, deltaEvery, 2)
 	live.stream.events(t, 1)
 	deadline := time.Now().Add(3 * time.Second)
 	for !live.env.clock.armedAt(t, 15*time.Second).Equal(testNow.Add(60 * time.Second)) {
