@@ -164,7 +164,7 @@ func markMedia(ctx context.Context, tool, path string) (string, error) {
 	return mediaPrefix + token, nil
 }
 
-func expandMedia(ctx context.Context, toolName, marker string) ([]Object, error) {
+func reference(toolName, marker string) (*mediaRef, error) {
 	tool, ok := strings.CutPrefix(toolName, "mcp__astra-media__")
 	token, marked := strings.CutPrefix(strings.TrimSpace(marker), mediaPrefix)
 	if !ok || (tool != "watch" && tool != "listen") || !marked {
@@ -186,6 +186,14 @@ func expandMedia(ctx context.Context, toolName, marker string) ([]Object, error)
 	if err != nil || json.Unmarshal(raw, &ref) != nil || ref.Tool != tool {
 		return nil, invalid
 	}
+	return &ref, nil
+}
+
+func expandMedia(ctx context.Context, toolName, marker string) ([]Object, error) {
+	ref, err := reference(toolName, marker)
+	if err != nil || ref == nil {
+		return nil, err
+	}
 	f, err := openMedia(ref.Path)
 	if err != nil {
 		return nil, err
@@ -196,7 +204,7 @@ func expandMedia(ctx context.Context, toolName, marker string) ([]Object, error)
 		return nil, errors.New("media file changed since the tool call")
 	}
 	var items []Object
-	if tool == "watch" {
+	if ref.Tool == "watch" {
 		items, err = videoFrames(ctx, f, ref.Duration)
 		if err != nil {
 			return nil, err

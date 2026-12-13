@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"time"
 )
 
 func gateway(upstream *url.URL, translate func(context.Context, Request) (Turn, error), generate Generate) http.Handler {
@@ -66,7 +67,7 @@ func gateway(upstream *url.URL, translate func(context.Context, Request) (Turn, 
 			return
 		}
 		if endpoint == "/v1/messages/count_tokens" {
-			gatewayJSON(w, 200, Object{"input_tokens": (len(body) + 3) / 4})
+			gatewayJSON(w, 200, Object{"input_tokens": estimateTokens(req, len(body))})
 			return
 		}
 		turn, err := translate(r.Context(), req)
@@ -75,7 +76,9 @@ func gateway(upstream *url.URL, translate func(context.Context, Request) (Turn, 
 			return
 		}
 		response := gatewayResponse{w: w, stream: req.Stream, id: "msg_" + rand.Text(), reason: "end_turn", content: []Object{}}
-		if err := generate(r.Context(), turn, response.emit); err != nil {
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		if err := response.generate(r.Context(), generate, turn, ticker.C); err != nil {
 			apiErr := gatewayAPIError(err, &APIError{502, "api_error", "Generation failed"})
 			if response.started {
 				response.send("error", gatewayErrorBody(apiErr))
@@ -189,6 +192,7 @@ func (s *gatewayResponse) closeText() error {
 }
 
 func (s *gatewayResponse) emit(e Event) error {
+	e.ToolName = strings.TrimPrefix(e.ToolName, "client_")
 	if e.InputTokens != 0 {
 		s.inputTokens = e.InputTokens
 	}
@@ -261,4 +265,43 @@ func (s *gatewayResponse) finish() {
 		return
 	}
 	s.send("message_stop", Object{})
+}
+
+func (s *gatewayResponse) generate(ctx context.Context, gen Generate, turn Turn, ticks <-chan time.Time) error {
+	if !s.stream {
+		return gen(ctx, turn, s.emit)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	events := make(chan Event)
+	done := make(chan error, 1)
+	go func() {
+		done <- gen(ctx, turn, func(e Event) error {
+			select {
+			case events <- e:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+	}()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case err := <-done:
+			return err
+		case e := <-events:
+			if err := s.emit(e); err != nil {
+				return err
+			}
+		case <-ticks:
+			if err := s.start(); err != nil {
+				return err
+			}
+			if err := s.send("ping", Object{}); err != nil {
+				return err
+			}
+		}
+	}
 }

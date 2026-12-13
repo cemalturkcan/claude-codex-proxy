@@ -11,6 +11,7 @@ import (
 type mediaExpander func(context.Context, string, string) ([]Object, error)
 
 type block struct {
+	Tool     Tool            `json:"tool"`
 	Type     string          `json:"type"`
 	Text     string          `json:"text"`
 	Name     string          `json:"name"`
@@ -21,8 +22,8 @@ type block struct {
 	Content  json.RawMessage `json:"content"`
 	IsError  bool            `json:"is_error"`
 	Source   struct {
-		Type      string `json:"type"`
-		URL       string `json:"url"`
+		Type string `json:"type"`
+
 		MediaType string `json:"media_type"`
 		Data      string `json:"data"`
 	} `json:"source"`
@@ -51,9 +52,7 @@ func (b block) imageURL() (string, error) {
 			return "data:" + b.Source.MediaType + ";base64," + b.Source.Data, nil
 		}
 	case "url":
-		if strings.HasPrefix(b.Source.URL, "https://") {
-			return b.Source.URL, nil
-		}
+		return "", &APIError{400, "invalid_request_error", "Astra requires base64 image data. Remote image URLs are unsupported."}
 	}
 	return "", errors.New("invalid image source")
 }
@@ -73,19 +72,22 @@ func translate(ctx context.Context, req Request, expand mediaExpander) (Turn, er
 	}
 	instructions = append(instructions, "Use only the provided client functions for tools. Call them directly by name. Do not use internal tools or search for deferred functions.")
 	choice, _ := req.ToolChoice["type"].(string)
-	for _, tool := range req.Tools {
+	toolIndex := map[string]int{}
+	addTool := func(tool Tool) {
 		if tool.Schema == nil || choice == "none" || choice == "tool" && tool.Name != req.ToolChoice["name"] {
-			continue
+			return
 		}
-		turn.Tools = append(turn.Tools, Object{"type": "function", "name": tool.Name, "description": tool.Description, "inputSchema": tool.Schema})
-	}
-	if choice == "tool" || choice == "any" {
-		if len(turn.Tools) == 0 {
-			return turn, errors.New("requested tool unavailable")
+		entry := Object{"type": "function", "name": clientToolName(tool.Name), "description": tool.Description, "inputSchema": tool.Schema}
+		if i, ok := toolIndex[tool.Name]; ok {
+			turn.Tools[i] = entry
+			return
 		}
-		instructions = append(instructions, "You must call one of the provided functions.")
+		toolIndex[tool.Name] = len(turn.Tools)
+		turn.Tools = append(turn.Tools, entry)
 	}
-	turn.Instructions = strings.Join(instructions, "\n\n")
+	for _, tool := range req.Tools {
+		addTool(tool)
+	}
 	turn.Effort, _ = req.OutputConfig["effort"].(string)
 	switch turn.Effort {
 	case "low", "medium", "high", "xhigh", "max":
@@ -154,7 +156,14 @@ func translate(ctx context.Context, req Request, expand mediaExpander) (Turn, er
 				}
 				flush()
 				calls[b.ID] = b.Name
-				turn.History = append(turn.History, Object{"type": "function_call", "call_id": b.ID, "name": b.Name, "arguments": string(b.Input)})
+				turn.History = append(turn.History, Object{"type": "function_call", "call_id": b.ID, "name": clientToolName(b.Name), "arguments": string(b.Input)})
+			case "web_search_tool_result", "tool_search_tool_result", "web_fetch_tool_result", "code_execution_tool_result", "bash_code_execution_tool_result", "text_editor_code_execution_tool_result":
+				if role != "assistant" || calls[b.ToolID] == "" {
+					return turn, errors.New("unmatched server tool result")
+				}
+				flush()
+				delete(calls, b.ToolID)
+				turn.History = append(turn.History, Object{"type": "function_call_output", "call_id": b.ToolID, "output": serverOutput(b.Content)})
 			case "tool_result":
 				flush()
 				name := calls[b.ToolID]
@@ -181,6 +190,11 @@ func translate(ctx context.Context, req Request, expand mediaExpander) (Turn, er
 						}
 					}
 				}
+			case "tool_addition":
+				if role != "developer" {
+					return turn, errors.New("invalid tool addition")
+				}
+				addTool(b.Tool)
 			case "thinking", "redacted_thinking":
 			default:
 				return turn, fmt.Errorf("unsupported content block %q", b.Type)
@@ -188,6 +202,13 @@ func translate(ctx context.Context, req Request, expand mediaExpander) (Turn, er
 		}
 		flush()
 	}
+	if choice == "tool" || choice == "any" {
+		if len(turn.Tools) == 0 {
+			return turn, errors.New("requested tool unavailable")
+		}
+		instructions = append(instructions, "You must call one of the provided functions.")
+	}
+	turn.Instructions = strings.Join(instructions, "\n\n")
 	if len(req.Messages) == 0 || len(turn.Input) == 0 && len(turn.History) == 0 {
 		return turn, errors.New("empty conversation")
 	}
@@ -231,7 +252,7 @@ func toolResult(ctx context.Context, b block, name string, current bool, expand 
 			}
 			output = append(output, Object{"type": "input_image", "image_url": uri})
 		case "tool_reference":
-			output = append(output, Object{"type": "input_text", "text": "Available tool: " + item.ToolName})
+			output = append(output, Object{"type": "input_text", "text": "Available tool: " + clientToolName(item.ToolName)})
 		default:
 			return nil, nil, errors.New("unsupported tool output")
 		}
@@ -240,4 +261,41 @@ func toolResult(ctx context.Context, b block, name string, current bool, expand 
 		output = []Object{{"type": "input_text", "text": "No output."}}
 	}
 	return output, media, nil
+}
+
+func clientToolName(name string) string {
+	if name == "mcp" || strings.HasPrefix(name, "mcp__") || strings.HasPrefix(name, "client_") {
+		return "client_" + name
+	}
+	return name
+}
+
+func serverOutput(raw json.RawMessage) string {
+	var results []struct{ Title, URL string }
+	var lines []string
+	if json.Unmarshal(raw, &results) == nil {
+		for _, r := range results {
+			lines = append(lines, strings.TrimSpace(r.Title+" "+r.URL))
+		}
+	} else {
+		var data struct {
+			URL, Stdout, Stderr string
+			Code                string  `json:"error_code"`
+			References          []block `json:"tool_references"`
+		}
+		if json.Unmarshal(raw, &data) == nil {
+			for _, v := range []string{data.Code, data.URL, data.Stdout, data.Stderr} {
+				if v != "" {
+					lines = append(lines, v)
+				}
+			}
+			for _, r := range data.References {
+				lines = append(lines, clientToolName(r.ToolName))
+			}
+		}
+	}
+	if len(lines) == 0 {
+		return "No public results."
+	}
+	return strings.Join(lines, "\n")
 }

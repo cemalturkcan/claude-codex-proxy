@@ -221,7 +221,9 @@ func (e codexError) apiError() error {
 		switch info {
 		case "usageLimitExceeded", "rateLimitExceeded", "sessionBudgetExceeded", "apiKeySpendLimitExceeded", "projectSpendLimitExceeded", "organizationSpendLimitExceeded":
 			status = 429
-		case "badRequest", "contextWindowExceeded":
+		case "contextWindowExceeded":
+			return &APIError{400, "invalid_request_error", "capability_rejected: prompt_too_long"}
+		case "badRequest":
 			status = 400
 		case "unauthorized":
 			status = 401

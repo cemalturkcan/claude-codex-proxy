@@ -201,3 +201,10 @@ func TestCodexStopsWhenClientWriteFails(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+func TestCodexContextOverflow(t *testing.T) {
+	err := codexError{CodexErrorInfo: "contextWindowExceeded"}.apiError()
+	if !strings.Contains(err.Error(), "capability_rejected: prompt_too_long") {
+		t.Fatal(err)
+	}
+}

@@ -293,3 +293,45 @@ func TestGatewayStreamingOverHTTP(t *testing.T) {
 		t.Fatalf("stream did not complete: %v", scanner.Err())
 	}
 }
+
+func TestStreamSendsHeartbeatDuringGeneration(t *testing.T) {
+	ticks := make(chan time.Time)
+	gen := func(ctx context.Context, turn Turn, emit func(Event) error) error {
+		select {
+		case ticks <- time.Now():
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+			return nil
+		}
+		return emit(Event{Text: "ok"})
+	}
+	w := httptest.NewRecorder()
+	response := gatewayResponse{w: w, stream: true, content: []Object{}}
+	if err := response.generate(t.Context(), gen, Turn{}, ticks); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(w.Body.String(), "event: ping\n") {
+		t.Fatal(w.Body.String())
+	}
+}
+
+func TestImageEncodingDoesNotInflateTokenEstimate(t *testing.T) {
+	h := testGateway(t, nil, nil)
+	count := func(data string) int {
+		body := `{"model":"` + astra + `","messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"` + data + `"}}]}]}`
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, gatewayRequest("POST", "/v1/messages/count_tokens", body))
+		var response struct {
+			Input int `json:"input_tokens"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+			t.Fatal(err)
+		}
+		return response.Input
+	}
+	const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+	if count(png) != count(png+strings.Repeat("AAAA", 10000)) {
+		t.Fatal("encoding bytes counted as text")
+	}
+}
