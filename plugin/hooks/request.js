@@ -11,6 +11,11 @@ function serverResult(content) {
 
 function publicBlock(block) {
   const { type, content } = block
+  if (type === "document") {
+    const text = block.source?.type === "text" ? block.source.data
+      : "Document content unavailable to Astra. Ask for text or images if needed."
+    return { type: "text", text }
+  }
   if (type === "text") return { type, text: block.text }
   if (type === "tool_result" && Array.isArray(content)) return { ...block, content: publicBlocks(content) }
   if (type.endsWith("_tool_result") && content) {

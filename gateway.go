@@ -137,6 +137,7 @@ type gatewayResponse struct {
 	textOpen     bool
 	inputTokens  int
 	outputTokens int
+	outputBytes  int
 }
 
 func (s *gatewayResponse) usage() Object {
@@ -203,10 +204,11 @@ func (s *gatewayResponse) emit(e Event) error {
 		return nil
 	}
 	if e.Text != "" {
+		s.outputBytes += len(e.Text)
 		return s.writeText(e.Text)
 	}
 	if s.outputTokens == 0 {
-		s.outputTokens = (len(e.Arguments) + len(e.ToolName) + 3) / 4
+		s.outputTokens = (s.outputBytes + len(e.Arguments) + len(e.ToolName) + 3) / 4
 	}
 	return s.writeTool(e)
 }

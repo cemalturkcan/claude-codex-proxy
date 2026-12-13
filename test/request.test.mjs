@@ -125,3 +125,16 @@ test("keeps public server tool output without encrypted data", async () => {
   const request = await buildRequest($, step)
   assert.deepEqual(request.messages[1], assistant(call, { ...result, content }))
 })
+
+test("retains the public text of an attached document", async () => {
+  const doc = {type:"document",source:{type:"text",media_type:"text/plain",data:"Article text"}}
+  const r = await buildRequest(session([user(doc)]),step)
+  assert.deepEqual(r.messages,[user(text("Article text"))])
+})
+
+test("PDF attachments in prior tool output leave a readable history", async () => {
+  const pdf = {type:"document",source:{type:"base64",media_type:"application/pdf",data:"opaque"}}
+  const tool = {type:"tool_result",tool_use_id:"read",content:[pdf]}
+  const r = await buildRequest(session([user(tool),assistant(text("Reviewed")),user(text("Continue"))]), step)
+  assert.deepEqual(r.messages[0],user({...tool,content:[text("Document content unavailable to Astra. Ask for text or images if needed.")]}))
+})

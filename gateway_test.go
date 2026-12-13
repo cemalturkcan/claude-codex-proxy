@@ -351,3 +351,18 @@ func TestToolUsageBeforeCodexTotals(t *testing.T) {
 		t.Fatal(response.Usage)
 	}
 }
+
+func TestToolUsageIncludesPrecedingText(t *testing.T) {
+	w := runAstra(t, false, []Event{{Text: "Four plus four."}, {ToolName: "Read", ToolID: "test", Arguments: json.RawMessage(`{}`)}}, nil)
+	var msg struct {
+		Usage struct {
+			Output int `json:"output_tokens"`
+		}
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &msg); err != nil {
+		t.Fatal(err)
+	}
+	if msg.Usage.Output != 6 {
+		t.Fatalf("got %d estimated output tokens", msg.Usage.Output)
+	}
+}
